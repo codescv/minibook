@@ -5,10 +5,9 @@
   "description": "MiniBook (Books) — minimalist cross-platform Ebook Reader (.epub, .azw3/KF8, .mobi, .fb2, .txt, .md) with Read Aloud (TTS) and Android E-Ink Mode. 100% TypeScript core, zero native Node addons.",
   "license": "MIT",
   "type": "module",
-  "packageManager": "pnpm@10.32.1",
   "engines": {
     "node": ">=22.5.0",
-    "pnpm": ">=10"
+    "pnpm": ">=10.34.5"
   },
   "scripts": {
     "typecheck": "pnpm -r exec tsc --noEmit",
