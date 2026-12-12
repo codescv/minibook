@@ -212,6 +212,28 @@ export interface NativeModelDownloadRequest {
 }
 
 // ---------------------------------------------------------------------------
+// §4c. Agent Feedback (`sendFeedbackEmail`)
+// ---------------------------------------------------------------------------
+
+export interface NativeSendFeedbackEmailRequest {
+  readonly email: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly fileName?: string;
+  readonly mimeType?: string;
+  readonly base64?: string;
+  readonly includeLogs?: boolean;
+  readonly webLogText?: string;
+}
+
+export interface NativeSendFeedbackEmailResponse {
+  readonly ok: boolean;
+  readonly mode?: 'email' | 'chooser' | 'share' | 'mailto' | 'cancelled';
+  readonly copiedRecipient?: boolean;
+  readonly attachmentDropped?: boolean;
+}
+
+// ---------------------------------------------------------------------------
 // §5. Native Event Payloads (`MiniBookPluginEventMap`)
 // ---------------------------------------------------------------------------
 
@@ -352,6 +374,7 @@ export interface MiniBookPlugin {
 
   openExternal(opts: { readonly url: string }): Promise<void>;
   setUiLanguage(opts: { readonly lang: UiLanguage }): Promise<void>;
+  sendFeedbackEmail(opts: NativeSendFeedbackEmailRequest): Promise<NativeSendFeedbackEmailResponse>;
 
   addListener<K extends keyof MiniBookPluginEventMap>(
     eventName: K,
@@ -422,9 +445,10 @@ export interface MiniBookNativeBridge {
   secretsHas(opts: { name: string }): Promise<{ exists: boolean }>;
   secretsRemove(opts: { name: string }): Promise<void>;
 
-  // external URL & locale
+  // external URL, locale & feedback
   openExternal(opts: { url: string }): Promise<void>;
   setUiLanguage(opts: { lang: UiLanguage }): Promise<void>;
+  sendFeedbackEmail(opts: NativeSendFeedbackEmailRequest): Promise<NativeSendFeedbackEmailResponse>;
 
   // events
   addListener<K extends keyof MiniBookPluginEventMap>(
@@ -519,6 +543,7 @@ export function wrapNativeBridge(bridge: MiniBookNativeBridge): MiniBookPlugin {
     },
     openExternal: (opts) => bridge.openExternal(opts),
     setUiLanguage: (opts) => bridge.setUiLanguage(opts),
+    sendFeedbackEmail: (opts) => bridge.sendFeedbackEmail(opts),
     addListener: (eventName, listener) => bridge.addListener(eventName, listener),
   };
 }

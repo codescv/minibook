@@ -27,6 +27,7 @@ import {
   type TocItem,
   type Utterance,
 } from '@minibook/core';
+import { recordWebDiag } from '../settings/web-diag-log';
 
 export interface MockHostHooks {
   readonly __isMockHost: true;
@@ -47,22 +48,28 @@ export async function openBookWithHost(
   bookId: BookId,
   detail: LibraryBookDetail | null,
 ): Promise<BookSession> {
-  if (isMockHost(host)) {
-    return host.openMockSession(bookId);
-  }
-  const rawBytes = new WindowedByteSource(host.files.byteSource(bookId, 'book'));
-  return openBook(
-    rawBytes,
-    {
-      fileName: detail?.fileName ?? `${bookId}.epub`,
-      getDerived: (name) => {
-        if (name !== 'text.bin') return null;
-        const derived = host.files.byteSource(bookId, 'text');
-        return derived.size > 0 ? new WindowedByteSource(derived) : null;
+  try {
+    if (isMockHost(host)) {
+      return await host.openMockSession(bookId);
+    }
+    const rawBytes = new WindowedByteSource(host.files.byteSource(bookId, 'book'));
+    return await openBook(
+      rawBytes,
+      {
+        fileName: detail?.fileName ?? `${bookId}.epub`,
+        getDerived: (name) => {
+          if (name !== 'text.bin') return null;
+          const derived = host.files.byteSource(bookId, 'text');
+          return derived.size > 0 ? new WindowedByteSource(derived) : null;
+        },
       },
-    },
-    detail?.index,
-  );
+      detail?.index,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    recordWebDiag('BRIDGE', `openBook(${bookId}) failed: ${msg}`);
+    throw err;
+  }
 }
 
 export async function inspectBookWithHost(
@@ -70,10 +77,16 @@ export async function inspectBookWithHost(
   src: ImportSource,
   hint: BookInspectHint,
 ): Promise<InspectedBook> {
-  if (isMockHost(host)) {
-    return host.inspectMockSource(src, hint);
+  try {
+    if (isMockHost(host)) {
+      return await host.inspectMockSource(src, hint);
+    }
+    return await inspectBook(src.bytes, hint);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    recordWebDiag('BRIDGE', `inspectBook(${hint.fileName}) failed: ${msg}`);
+    throw err;
   }
-  return inspectBook(src.bytes, hint);
 }
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/;

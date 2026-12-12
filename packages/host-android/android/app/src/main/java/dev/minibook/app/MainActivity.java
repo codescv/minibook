@@ -51,12 +51,18 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        CrashLogRecorder.install(getApplicationContext(), MiniBookDiagLog.shared());
         registerPlugin(MiniBookPlugin.class);
         super.onCreate(savedInstanceState);
         this.keepRunning = true;
 
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
-        einkDetected = EinkDetector.detect(this).eink;
+        EinkDetector.DetectionResult einkInfo = EinkDetector.detect(this);
+        einkDetected = einkInfo.eink;
+        MiniBookDiagLog.shared().log(
+            "APP",
+            "launch eink=" + einkInfo.eink + " vendor=" + einkInfo.vendor + " model=" + einkInfo.model
+        );
 
         MiniBookPlugin.handleIncomingIntent(this, getIntent());
         MiniBookPlugin.scanDroppedInUserBooks(this);

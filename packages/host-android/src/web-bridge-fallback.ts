@@ -37,6 +37,8 @@ import type {
   NativeHttpResponse,
   NativeModelDownloadRequest,
   NativePickedFile,
+  NativeSendFeedbackEmailRequest,
+  NativeSendFeedbackEmailResponse,
   NativeSocketCloseRequest,
   NativeSocketOpenRequest,
   NativeSocketSendRequest,
@@ -631,12 +633,27 @@ export function createWebFallbackMiniBookBridge(): MiniBookNativeBridge {
     },
 
     async openExternal(opts: { url: string }): Promise<void> {
+      if (typeof document !== 'undefined' && /^mailto:/i.test(opts.url)) {
+        const anchor = document.createElement('a');
+        anchor.href = opts.url;
+        anchor.rel = 'noopener noreferrer';
+        anchor.click();
+        return;
+      }
       if (typeof window !== 'undefined' && typeof window.open === 'function') {
         window.open(opts.url, '_blank', 'noopener,noreferrer');
       }
     },
 
     async setUiLanguage(_opts: { lang: UiLanguage }): Promise<void> {},
+
+    async sendFeedbackEmail(
+      _opts: NativeSendFeedbackEmailRequest,
+    ): Promise<NativeSendFeedbackEmailResponse> {
+      throw Object.assign(new Error('sendFeedbackEmail is not implemented on web'), {
+        code: 'UNIMPLEMENTED',
+      });
+    },
 
     async addListener<K extends keyof MiniBookPluginEventMap>(
       eventName: K,

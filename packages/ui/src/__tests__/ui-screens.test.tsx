@@ -90,6 +90,7 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
       'eink-mode',
       'keep-screen-on',
       'storage',
+      'agent-feedback',
       'version-licenses',
     ]);
     expect(c1.textContent).not.toContain('READ ALOUD');
@@ -121,12 +122,13 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
       'full-refresh',
       'text-boldness',
       'storage',
+      'agent-feedback',
       'version-licenses',
     ]);
 
-    // Distinct union of all settings rows across both modes is 8 (READING 6 + ABOUT 2)
+    // Distinct union of all settings rows across both modes is 9 (READING 6 + ABOUT 3)
     const allDistinctRows = new Set([...desktopRows, ...einkRows]);
-    expect(allDistinctRows.size).toBe(8);
+    expect(allDistinctRows.size).toBe(9);
 
     // E-Ink toggles use 2px-bordered On/Off group (`role="group"`), zero switch sliders
     expect(c2.querySelectorAll('[role="switch"]')).toHaveLength(0);

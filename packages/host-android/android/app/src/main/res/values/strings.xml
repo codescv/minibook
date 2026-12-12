@@ -5,4 +5,5 @@
     <string name="package_name" translatable="false">dev.minibook.app</string>
     <string name="custom_url_scheme" translatable="false">dev.minibook.app</string>
     <string name="read_aloud_channel_name">Books Read Aloud</string>
+    <string name="send_feedback_chooser_title">Send Feedback</string>
 </resources>

@@ -17,8 +17,10 @@ import { useHostContext } from '../host/HostContext';
 import { useT } from '../i18n';
 import { useSpeechModelStatus } from '../speech/speech-model-store';
 import { computeEffectiveVolumeKeyPaging } from '../theme/theme-manager';
+import { AgentFeedbackSheet } from './AgentFeedbackSheet';
+import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.8';
+export const APP_VERSION = '0.2.9';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 
@@ -48,6 +50,7 @@ export function SettingsScreen(): ReactElement {
 
   const [storageMb, setStorageMb] = useState<string>('0.0 MB');
   const [cacheBytes, setCacheBytes] = useState<number>(0);
+  const [feedbackEmail, setFeedbackEmail] = useState<string>(() => readAgentFeedbackEmail());
 
   useEffect(() => {
     let cancelled = false;
@@ -273,7 +276,32 @@ export function SettingsScreen(): ReactElement {
       ),
     });
 
-    // Version 0.2.5 · Licenses
+    // Agent Feedback
+    list.push({
+      key: 'row-agent-feedback',
+      kind: 'row',
+      render: () => (
+        <button
+          type="button"
+          className="mb-list-row"
+          data-setting-row="agent-feedback"
+          data-testid="open-agent-feedback-btn"
+          onClick={() => useRouteStore.getState().openSheet('agent-feedback')}
+        >
+          <span className="mb-feedback-row-text">
+            <span>{t('feedbackTitle')}</span>
+            <span className="mb-list-row-meta" data-testid="agent-feedback-status">
+              {feedbackEmail
+                ? t('feedbackStatusConfigured', { email: feedbackEmail })
+                : t('feedbackStatusUnconfigured')}
+            </span>
+          </span>
+          <span className="mb-list-row-meta">▸</span>
+        </button>
+      ),
+    });
+
+    // Version 0.2.9 · Licenses
     list.push({
       key: 'row-version',
       kind: 'row',
@@ -301,6 +329,7 @@ export function SettingsScreen(): ReactElement {
     boldIdx,
     storageMb,
     cacheBytes,
+    feedbackEmail,
     updateSettings,
   ]);
 
@@ -352,6 +381,14 @@ export function SettingsScreen(): ReactElement {
           )}
         />
       </div>
+
+      {/* Agent Feedback Sheet */}
+      <AgentFeedbackSheet
+        open={activeSheet === 'agent-feedback'}
+        appVersion={host.info.appVersion || APP_VERSION}
+        onClose={handleCloseSheet}
+        onEmailChanged={setFeedbackEmail}
+      />
 
       {/* Open-Source Licenses Sheet */}
       <Sheet

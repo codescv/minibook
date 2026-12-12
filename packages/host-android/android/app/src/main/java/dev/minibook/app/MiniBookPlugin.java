@@ -6,11 +6,15 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.View;
@@ -47,6 +51,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -79,6 +84,8 @@ import org.json.JSONObject;
 public class MiniBookPlugin extends Plugin {
     private static final String SECRETS_PREFS = "minibook_secrets";
     private static final int MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024;
+    private static final int FEEDBACK_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+    private static final long FEEDBACK_CACHE_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final long MAX_SPEECH_CACHE_BYTES = 200L * 1024L * 1024L;
     private static final Pattern SECRET_PATTERN = Pattern.compile("\\{\\{secret:([a-zA-Z0-9._-]{1,64})\\}\\}");
     private static final Pattern SAFE_BOOK_ID = Pattern.compile("^[a-zA-Z0-9_-]{2,80}$");
@@ -180,7 +187,9 @@ public class MiniBookPlugin extends Plugin {
                 try {
                     JSONObject item = copyContentUriToTmp(appCtx, dataRoot, uri, "incoming");
                     if (item != null) copied.add(item);
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    MiniBookDiagLog.shared().log("IMPORT", "incoming copy failed: " + e.getMessage());
+                }
             }
             if (copied.isEmpty()) return;
 
@@ -301,6 +310,7 @@ public class MiniBookPlugin extends Plugin {
             } catch (IllegalArgumentException e) {
                 call.reject(e.getMessage(), "invalid-argument", e);
             } catch (IOException e) {
+                MiniBookDiagLog.shared().log("IMPORT", "fsRead io error: " + e.getMessage());
                 call.reject("fsRead failed: " + e.getMessage(), "corrupt-book", e);
             }
         });
@@ -1330,6 +1340,7 @@ public class MiniBookPlugin extends Plugin {
 
     @PluginMethod
     public void speechPlay(PluginCall call) {
+        MiniBookDiagLog.shared().log("SPEECH", "play");
         ReadAloudService.runCommand(getContext(), true, svc -> {
             svc.startPlayback();
             call.resolve(new JSObject());
@@ -1351,6 +1362,7 @@ public class MiniBookPlugin extends Plugin {
 
     @PluginMethod
     public void speechStop(PluginCall call) {
+        MiniBookDiagLog.shared().log("SPEECH", "stop");
         ReadAloudService svc = ReadAloudService.peekInstance();
         if (svc != null) {
             mainHandler.post(() -> {
@@ -1636,6 +1648,10 @@ public class MiniBookPlugin extends Plugin {
 
         ioPool.execute(() -> {
             try {
+                MiniBookDiagLog.shared().log(
+                    "MODEL",
+                    "download start id=" + id + " variant=" + variant + " files=" + files.size()
+                );
                 ModelDownloadManager.DownloadRequest req = new ModelDownloadManager.DownloadRequest(
                     id,
                     variant,
@@ -1646,8 +1662,10 @@ public class MiniBookPlugin extends Plugin {
                 JSONObject st = getModelDownloader().startDownload(req);
                 call.resolve(toJSObject(st));
             } catch (IllegalArgumentException e) {
+                MiniBookDiagLog.shared().log("MODEL", "download invalid: " + e.getMessage());
                 call.reject(e.getMessage(), "invalid-argument", e);
             } catch (Exception e) {
+                MiniBookDiagLog.shared().log("MODEL", "download failed: " + e.getMessage());
                 call.reject("modelDownload failed: " + e.getMessage(), "network", e);
             }
         });
@@ -1741,7 +1759,11 @@ public class MiniBookPlugin extends Plugin {
             Activity act = getActivity();
             if (act != null && getBridge() != null && getBridge().getWebView() != null) {
                 View webView = getBridge().getWebView();
-                done = EinkRefresher.performFullRefresh(webView);
+                try {
+                    done = EinkRefresher.performFullRefresh(webView);
+                } catch (Throwable t) {
+                    MiniBookDiagLog.shared().log("EINK", "fullRefresh failed: " + t.getMessage());
+                }
             }
             JSObject out = new JSObject();
             out.put("done", done);
@@ -1867,6 +1889,397 @@ public class MiniBookPlugin extends Plugin {
         } catch (Exception e) {
             call.reject("openExternal failed: " + e.getMessage(), "invalid-argument", e);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // §7. Agent Feedback (`sendFeedbackEmail`) — multi-attachment + 10m diag log
+    // -------------------------------------------------------------------------
+
+    private static final class StagedFeedbackAttachment {
+        final Uri uri;
+        final String mimeType;
+
+        StagedFeedbackAttachment(Uri uri, String mimeType) {
+            this.uri = uri;
+            this.mimeType = mimeType;
+        }
+    }
+
+    @PluginMethod
+    public void sendFeedbackEmail(PluginCall call) {
+        final String email = FeedbackEmailIntentBuilder.sanitizeSingleLine(call.getString("email", ""));
+        if (!FeedbackEmailIntentBuilder.isValidEmail(email)) {
+            call.reject("Invalid email address", "INVALID_EMAIL");
+            return;
+        }
+        final String subject = FeedbackEmailIntentBuilder.sanitizeSingleLine(call.getString("subject", ""));
+        final String body = call.getString("body", "");
+        final String fileName = call.getString("fileName", "");
+        final String mimeTypeArg = call.getString("mimeType", "");
+        final String rawBase64 = FeedbackAttachmentNames.stripDataUrlPrefix(call.getString("base64", ""));
+        final boolean includeLogs = Boolean.TRUE.equals(call.getBoolean("includeLogs", true));
+        final String webLogText = call.getString("webLogText", "");
+
+        final boolean hasImage = !rawBase64.isEmpty();
+        if (!hasImage && !includeLogs) {
+            mainHandler.post(() -> launchPlainFeedbackEmail(call, email, subject, body));
+            return;
+        }
+
+        ioPool.execute(() -> {
+            try {
+                Context ctx = getContext();
+                if (ctx == null) {
+                    call.reject("Context unavailable", "UNAVAILABLE");
+                    return;
+                }
+                File feedbackDir = new File(ctx.getCacheDir(), "feedback");
+                if (!feedbackDir.exists() && !feedbackDir.mkdirs()) {
+                    call.reject("Failed to create feedback cache directory", "CACHE_ERROR");
+                    return;
+                }
+                long nowMs = System.currentTimeMillis();
+                purgeExpiredFeedbackCache(feedbackDir, nowMs, FEEDBACK_CACHE_TTL_MS);
+
+                List<StagedFeedbackAttachment> staged = new ArrayList<>(2);
+                String authority = ctx.getPackageName() + ".fileprovider";
+                String canonicalDir = feedbackDir.getCanonicalPath() + File.separator;
+
+                if (hasImage) {
+                    byte[] imageBytes = Base64.decode(rawBase64, Base64.DEFAULT);
+                    if (imageBytes.length == 0) {
+                        call.reject("Image payload is empty", "EMPTY_IMAGE");
+                        return;
+                    }
+                    if (imageBytes.length > FEEDBACK_IMAGE_MAX_BYTES) {
+                        call.reject("Image is too large", "IMAGE_TOO_LARGE");
+                        return;
+                    }
+                    String normalizedImgMime = FeedbackAttachmentNames.normalizeMime(
+                        mimeTypeArg != null && !mimeTypeArg.trim().isEmpty() ? mimeTypeArg : "image/*"
+                    );
+                    String safeImgName = FeedbackAttachmentNames.sanitize(fileName, normalizedImgMime);
+                    File imgFile = uniqueFeedbackFile(feedbackDir, safeImgName);
+                    if (!imgFile.getCanonicalPath().startsWith(canonicalDir)) {
+                        call.reject("Invalid attachment path", "INVALID_PATH");
+                        return;
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(imgFile)) {
+                        fos.write(imageBytes);
+                    }
+                    Uri imgUri = FileProvider.getUriForFile(ctx, authority, imgFile);
+                    staged.add(new StagedFeedbackAttachment(imgUri, normalizedImgMime));
+                }
+
+                if (includeLogs) {
+                    String report = buildNativeDiagnosticLog(ctx, subject, body, webLogText, nowMs);
+                    String logName = MiniBookDiagLog.formatAttachmentFileName(nowMs, TimeZone.getDefault());
+                    File logFile = uniqueFeedbackFile(feedbackDir, logName);
+                    if (!logFile.getCanonicalPath().startsWith(canonicalDir)) {
+                        call.reject("Invalid log attachment path", "INVALID_PATH");
+                        return;
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(logFile)) {
+                        fos.write(report.getBytes(StandardCharsets.UTF_8));
+                    }
+                    Uri logUri = FileProvider.getUriForFile(ctx, authority, logFile);
+                    staged.add(new StagedFeedbackAttachment(logUri, "text/plain"));
+                }
+
+                MiniBookDiagLog.shared().log(
+                    "FEEDBACK",
+                    "dispatch attachments=" + staged.size() + " includeLogs=" + includeLogs
+                );
+                mainHandler.post(() -> launchMultiAttachmentFeedbackEmail(call, email, subject, body, staged));
+            } catch (IllegalArgumentException e) {
+                MiniBookDiagLog.shared().log("FEEDBACK", "invalid image payload: " + e.getMessage());
+                call.reject("Invalid image payload: " + e.getMessage(), "INVALID_IMAGE", e);
+            } catch (Exception e) {
+                MiniBookDiagLog.shared().log("FEEDBACK", "prepare failed: " + e.getMessage());
+                call.reject("Failed to prepare feedback email: " + e.getMessage(), "PREPARE_FAILED", e);
+            }
+        });
+    }
+
+    private String buildNativeDiagnosticLog(
+        Context ctx,
+        String subject,
+        String body,
+        String webLogText,
+        long nowMs
+    ) {
+        MiniBookDiagLog.ReportInput in = new MiniBookDiagLog.ReportInput();
+        in.subject = subject != null ? subject : "";
+        in.userDescription = body != null ? body : "";
+        in.webLogText = webLogText != null ? webLogText : "";
+        in.crashFile = CrashLogRecorder.crashFileFor(ctx.getApplicationContext());
+        in.logcatReader = new AndroidLogcatReader();
+        in.pid = Process.myPid();
+        in.nowMs = nowMs;
+        in.osInfo = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")";
+        in.deviceInfo = (Build.MANUFACTURER != null ? Build.MANUFACTURER : "") + " "
+            + (Build.MODEL != null ? Build.MODEL : "");
+        in.locale = Locale.getDefault().toLanguageTag();
+        try {
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            in.appVersion = pi.versionName != null ? pi.versionName : "";
+            in.appVersionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? (int) pi.getLongVersionCode()
+                : pi.versionCode;
+        } catch (Exception ignored) {
+            in.appVersion = "0.2.9";
+            in.appVersionCode = 11;
+        }
+        try {
+            EinkDetector.DetectionResult eink = EinkDetector.detect(ctx);
+            in.einkInfo = "eink=" + eink.eink + " vendor=" + eink.vendor + " refresh=" + eink.refresh;
+        } catch (Exception ignored) {}
+        return MiniBookDiagLog.shared().buildFeedbackReport(in);
+    }
+
+    private static void purgeExpiredFeedbackCache(File dir, long nowMs, long ttlMs) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f != null && f.isFile() && nowMs - f.lastModified() > ttlMs) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private static File uniqueFeedbackFile(File dir, String baseName) {
+        File candidate = new File(dir, baseName);
+        if (!candidate.exists()) return candidate;
+        int dot = baseName.lastIndexOf('.');
+        String stem = dot > 0 ? baseName.substring(0, dot) : baseName;
+        String ext = dot > 0 ? baseName.substring(dot) : "";
+        for (int i = 1; i <= 50; i++) {
+            File next = new File(dir, stem + "_" + i + ext);
+            if (!next.exists()) return next;
+        }
+        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+    }
+
+    private void launchPlainFeedbackEmail(PluginCall call, String email, String subject, String body) {
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context unavailable", "UNAVAILABLE");
+            return;
+        }
+        String safeSubject = subject == null ? "" : subject;
+        String safeBody = body == null ? "" : body;
+        String mailtoUrl =
+            FeedbackEmailIntentBuilder.mailtoUri(email)
+                + "?subject=" + Uri.encode(safeSubject)
+                + "&body=" + Uri.encode(safeBody);
+
+        Intent sendTo = new Intent(Intent.ACTION_SENDTO, Uri.parse(mailtoUrl));
+        sendTo.putExtra(Intent.EXTRA_EMAIL, new String[] { email });
+        sendTo.putExtra(Intent.EXTRA_SUBJECT, safeSubject);
+        sendTo.putExtra(Intent.EXTRA_TEXT, safeBody);
+        sendTo.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        try {
+            context.startActivity(sendTo);
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("mode", "email");
+            call.resolve(ret);
+            return;
+        } catch (ActivityNotFoundException | SecurityException ignored) {}
+
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("message/rfc822");
+            send.putExtra(Intent.EXTRA_EMAIL, new String[] { email });
+            send.putExtra(Intent.EXTRA_SUBJECT, safeSubject);
+            send.putExtra(Intent.EXTRA_TEXT, safeBody);
+            Intent chooser = Intent.createChooser(
+                send,
+                safeSubject.isEmpty() ? localizedSendFeedbackTitle(context) : safeSubject
+            );
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(chooser);
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("mode", "chooser");
+            call.resolve(ret);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            call.reject("No installed app can send email", "NO_EMAIL_APP", e);
+        }
+    }
+
+    private void launchMultiAttachmentFeedbackEmail(
+        PluginCall call,
+        String email,
+        String subject,
+        String body,
+        List<StagedFeedbackAttachment> attachments
+    ) {
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context unavailable", "UNAVAILABLE");
+            return;
+        }
+        if (attachments.isEmpty()) {
+            launchPlainFeedbackEmail(call, email, subject, body);
+            return;
+        }
+
+        String safeSubject = subject == null ? "" : subject;
+        String safeBody = body == null ? "" : body;
+        List<Uri> uris = new ArrayList<>(attachments.size());
+        List<String> mimes = new ArrayList<>(attachments.size());
+        for (StagedFeedbackAttachment a : attachments) {
+            uris.add(a.uri);
+            mimes.add(a.mimeType);
+        }
+
+        List<FeedbackEmailIntentBuilder.SendTarget> targets;
+        try {
+            targets = resolveFeedbackEmailTargets(context, email, mimes);
+        } catch (Exception e) {
+            targets = Collections.emptyList();
+        }
+        List<FeedbackEmailIntentBuilder.Spec> plan = FeedbackEmailIntentBuilder.plan(targets, mimes);
+        Exception lastError = null;
+        for (FeedbackEmailIntentBuilder.Spec spec : plan) {
+            try {
+                Intent send = buildFeedbackSendIntent(spec, email, safeSubject, safeBody, uris);
+                Intent toStart = send;
+                if (spec.strategy == FeedbackEmailIntentBuilder.Strategy.CHOOSER) {
+                    toStart = Intent.createChooser(
+                        send,
+                        safeSubject.isEmpty() ? localizedSendFeedbackTitle(context) : safeSubject
+                    );
+                    toStart.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
+                if (spec.packageName != null) {
+                    for (Uri uri : uris) {
+                        context.grantUriPermission(
+                            spec.packageName,
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        );
+                    }
+                }
+                context.startActivity(toStart);
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("mode", spec.mode());
+                call.resolve(ret);
+                return;
+            } catch (ActivityNotFoundException | SecurityException e) {
+                lastError = e;
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+        if (lastError == null || lastError instanceof ActivityNotFoundException) {
+            call.reject("No installed app can send email", "NO_EMAIL_APP", lastError);
+        } else {
+            call.reject("Failed to launch email app: " + lastError.getMessage(), "LAUNCH_FAILED", lastError);
+        }
+    }
+
+    private String localizedSendFeedbackTitle(Context context) {
+        try {
+            int id = context.getResources().getIdentifier(
+                "send_feedback_chooser_title",
+                "string",
+                context.getPackageName()
+            );
+            if (id != 0) return context.getString(id);
+        } catch (Exception ignored) {}
+        return "Send Feedback";
+    }
+
+    private static List<FeedbackEmailIntentBuilder.SendTarget> resolveFeedbackEmailTargets(
+        Context context,
+        String to,
+        List<String> mimes
+    ) {
+        PackageManager pm = context.getPackageManager();
+        Intent mailtoProbe = new Intent(
+            Intent.ACTION_SENDTO,
+            Uri.parse(FeedbackEmailIntentBuilder.mailtoUri(to))
+        );
+
+        String defaultPackage = null;
+        String defaultActivity = null;
+        ResolveInfo defaultInfo = pm.resolveActivity(mailtoProbe, PackageManager.MATCH_DEFAULT_ONLY);
+        if (defaultInfo != null && defaultInfo.activityInfo != null) {
+            defaultPackage = defaultInfo.activityInfo.packageName;
+            defaultActivity = defaultInfo.activityInfo.name;
+        }
+
+        List<FeedbackEmailIntentBuilder.ResolvedActivity> mailtoActivities = new ArrayList<>();
+        collectResolvedActivities(mailtoActivities, pm.queryIntentActivities(mailtoProbe, PackageManager.MATCH_DEFAULT_ONLY));
+        collectResolvedActivities(mailtoActivities, pm.queryIntentActivities(mailtoProbe, 0));
+
+        return FeedbackEmailIntentBuilder.resolveTargets(
+            defaultPackage,
+            defaultActivity,
+            mailtoActivities,
+            context.getPackageName(),
+            mimes,
+            (pkg, action, mimeType) -> {
+                Intent probe = new Intent(action);
+                probe.setType(mimeType);
+                probe.setPackage(pkg);
+                List<FeedbackEmailIntentBuilder.ResolvedActivity> out = new ArrayList<>();
+                collectResolvedActivities(out, pm.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY));
+                return out;
+            }
+        );
+    }
+
+    private static void collectResolvedActivities(
+        List<FeedbackEmailIntentBuilder.ResolvedActivity> out,
+        @Nullable List<ResolveInfo> infos
+    ) {
+        if (infos == null) return;
+        for (ResolveInfo info : infos) {
+            if (info != null && info.activityInfo != null && info.activityInfo.packageName != null) {
+                out.add(new FeedbackEmailIntentBuilder.ResolvedActivity(
+                    info.activityInfo.packageName,
+                    info.activityInfo.name
+                ));
+            }
+        }
+    }
+
+    private static Intent buildFeedbackSendIntent(
+        FeedbackEmailIntentBuilder.Spec spec,
+        String to,
+        String subject,
+        String body,
+        List<Uri> uris
+    ) {
+        boolean multiple = uris.size() > 1;
+        Intent send = new Intent(multiple ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
+        if (spec.type != null) send.setType(spec.type);
+        if (!to.isEmpty()) send.putExtra(Intent.EXTRA_EMAIL, new String[] { to });
+        send.putExtra(Intent.EXTRA_SUBJECT, subject);
+        send.putExtra(Intent.EXTRA_TEXT, body);
+        if (multiple) {
+            send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(uris));
+        } else {
+            send.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+        }
+        ClipData clip = ClipData.newRawUri("feedback_attachments", uris.get(0));
+        for (int i = 1; i < uris.size(); i++) {
+            clip.addItem(new ClipData.Item(uris.get(i)));
+        }
+        send.setClipData(clip);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (spec.className != null) {
+            send.setClassName(spec.packageName, spec.className);
+        } else if (spec.packageName != null) {
+            send.setPackage(spec.packageName);
+        }
+        return send;
     }
 
     // -------------------------------------------------------------------------

@@ -528,7 +528,7 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
         tr: expect.not.stringMatching(/^none$/),
       });
 
-    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Back to Library' }).click();
 
     // 2. Open multi-page book (`b_long40k`), summon ReadAloudBar -> VoiceSheet -> On-Device tab:
     //    verify sheet transition, live mirror switch, 0px vertical layout shift across download states, and grabber pull-to-dismiss!

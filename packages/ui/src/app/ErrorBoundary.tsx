@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { resolveActiveLocale, translate } from '../i18n';
+import { recordWebDiag } from '../settings/web-diag-log';
 
 export interface AppErrorBoundaryProps {
   readonly children?: ReactNode;
@@ -28,6 +29,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
+    recordWebDiag('REACT', `ErrorBoundary: ${error.message || String(error)}`);
     if (typeof window !== 'undefined') {
       const list = (window.__minibookBootErrors = window.__minibookBootErrors ?? []);
       const summary = `react:${error.message || String(error)}`;

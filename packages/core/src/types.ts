@@ -1171,12 +1171,35 @@ export interface KeyPolicy {
 
 export type HardwareKey = 'volume-up' | 'volume-down' | 'page-up' | 'page-down';
 
+export interface FeedbackAttachmentInput {
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly base64: string;
+}
+
+export interface SendFeedbackEmailRequest {
+  readonly email: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly attachment?: FeedbackAttachmentInput;
+  readonly includeLogs?: boolean;
+  readonly webLogText?: string;
+}
+
+export interface SendFeedbackEmailResult {
+  readonly ok: boolean;
+  readonly mode?: 'email' | 'chooser' | 'share' | 'mailto' | 'cancelled';
+  readonly copiedRecipient?: boolean;
+  readonly attachmentDropped?: boolean;
+}
+
 export interface DeviceApi {
   setImmersive(enabled: boolean): Promise<void>;
   setKeepScreenOn(enabled: boolean): Promise<void>;
   fullRefresh(): Promise<boolean>;
   setKeyPolicy(policy: KeyPolicy): Promise<void>;
   setUiLanguage?(lang: UiLanguage): Promise<void>;
+  sendFeedbackEmail?(req: SendFeedbackEmailRequest): Promise<SendFeedbackEmailResult | void>;
 }
 
 export interface IncomingFileDescriptor {

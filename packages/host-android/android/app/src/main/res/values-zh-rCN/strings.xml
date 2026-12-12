@@ -3,4 +3,5 @@
     <string name="app_name">Books</string>
     <string name="title_activity_main">Books</string>
     <string name="read_aloud_channel_name">Books 朗读</string>
+    <string name="send_feedback_chooser_title">发送反馈</string>
 </resources>

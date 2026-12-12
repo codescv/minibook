@@ -5,4 +5,5 @@
     <files-path name="internal_files" path="." />
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <cache-path name="feedback" path="feedback/" />
 </paths>

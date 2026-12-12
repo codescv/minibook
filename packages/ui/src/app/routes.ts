@@ -10,7 +10,8 @@ export type ActiveSheetKind =
   | 'voice'
   | 'sleep'
   | 'book-info'
-  | 'licenses';
+  | 'licenses'
+  | 'agent-feedback';
 
 export type ContentsTab = 'contents' | 'bookmarks' | 'search';
 

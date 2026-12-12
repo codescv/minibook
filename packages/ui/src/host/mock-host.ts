@@ -31,6 +31,8 @@ import {
   type SectionDoc,
   type SectionRef,
   type SectionText,
+  type SendFeedbackEmailRequest,
+  type SendFeedbackEmailResult,
   type SleepTimerConfig,
   type SpeechEvent,
   type SpeechModelState,
@@ -720,6 +722,9 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
   public fullRefreshResult = true;
   public externalOpenedUrls: string[] = [];
   public sharedBookIds: BookId[] = [];
+  public feedbackEmailRequests: SendFeedbackEmailRequest[] = [];
+  public feedbackEmailResult: SendFeedbackEmailResult = { ok: true, mode: 'email' };
+  public feedbackEmailError: Error | null = null;
 
   constructor(options?: MockPlatformHostOptions) {
     const platform = options?.platform ?? 'desktop';
@@ -728,7 +733,7 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
 
     this.info = {
       platform,
-      appVersion: options?.appVersion ?? '0.2.8',
+      appVersion: options?.appVersion ?? '0.2.9',
       capabilities: {
         nativeSpeechQueue: platform !== 'desktop',
         volumeKeyPaging: isAndroid,
@@ -1364,6 +1369,13 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
     },
     setUiLanguage: async (lang) => {
       this.lastUiLanguage = lang;
+    },
+    sendFeedbackEmail: async (req) => {
+      this.feedbackEmailRequests.push(req);
+      if (this.feedbackEmailError) {
+        throw this.feedbackEmailError;
+      }
+      return this.feedbackEmailResult;
     },
   };
 

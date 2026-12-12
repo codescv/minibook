@@ -170,15 +170,19 @@
   color: #000000 !important;
 }
 
-/* R1 — Strip native browser <input> spin buttons & search cancel decorations */
+/* R1 — Strip native browser <input> / <textarea> decorations */
 :root[data-eink="1"] input,
-:root[data-eink="true"] input {
+:root[data-eink="true"] input,
+:root[data-eink="1"] textarea,
+:root[data-eink="true"] textarea {
   -webkit-appearance: none !important;
   appearance: none !important;
 }
 
 :root[data-eink="1"] input::placeholder,
-:root[data-eink="true"] input::placeholder {
+:root[data-eink="true"] input::placeholder,
+:root[data-eink="1"] textarea::placeholder,
+:root[data-eink="true"] textarea::placeholder {
   color: #000000 !important;
   opacity: 1 !important;
 }

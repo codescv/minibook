@@ -22,6 +22,8 @@ import {
   type MiniBookPluginEventMap,
   type NativeFsEntry,
   type NativePickedFile,
+  type NativeSendFeedbackEmailRequest,
+  type NativeSendFeedbackEmailResponse,
   type SpeechJournalCheckpoint,
 } from './plugin-types.js';
 import { NativeSpeechPlayer } from './speech/NativeSpeechPlayer.js';
@@ -43,6 +45,8 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
   immersiveCalls: boolean[] = [];
   keyPolicyCalls: boolean[] = [];
   uiLanguageCalls: UiLanguage[] = [];
+  feedbackCalls: NativeSendFeedbackEmailRequest[] = [];
+  feedbackResponse: NativeSendFeedbackEmailResponse = { ok: true, mode: 'email' };
   einkDevice = {
     eink: false,
     vendor: null as string | null,
@@ -429,6 +433,10 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
   async openExternal() {}
   async setUiLanguage(opts: { lang: UiLanguage }) {
     this.uiLanguageCalls.push(opts.lang);
+  }
+  async sendFeedbackEmail(opts: NativeSendFeedbackEmailRequest): Promise<NativeSendFeedbackEmailResponse> {
+    this.feedbackCalls.push(opts);
+    return this.feedbackResponse;
   }
 
   async addListener<K extends keyof MiniBookPluginEventMap>(
@@ -1100,5 +1108,54 @@ describe('@minibook/host-android PluginByteSource, FileLibraryStore & CapacitorP
     await host.device.setUiLanguage?.('ja');
     await host.device.setUiLanguage?.('system');
     expect(bridge.uiLanguageCalls).toEqual(['zh-CN', 'ja', 'system']);
+  });
+
+  it('forwards device.sendFeedbackEmail (including includeLogs + webLogText + attachment) and records bridge errors', async () => {
+    const bridge = new InMemoryNativeBridge();
+    bridge.feedbackResponse = { ok: true, mode: 'share', copiedRecipient: true };
+    const diags: Array<{ tag: string; message: string }> = [];
+    const host = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'ios',
+      onDiagnostic: (tag, message) => diags.push({ tag, message }),
+    });
+
+    const res = await host.device.sendFeedbackEmail?.({
+      email: 'agent@example.com',
+      subject: 'minibook: [v0.2.9] Crash report',
+      body: 'Body text',
+      attachment: { fileName: 'screen.png', mimeType: 'image/png', base64: 'iVBORw==' },
+      includeLogs: true,
+      webLogText: '2026-01-01T00:00:00.000+00:00 [JS] test',
+    });
+    expect(res).toEqual({ ok: true, mode: 'share', copiedRecipient: true });
+    expect(bridge.feedbackCalls).toEqual([
+      {
+        email: 'agent@example.com',
+        subject: 'minibook: [v0.2.9] Crash report',
+        body: 'Body text',
+        fileName: 'screen.png',
+        mimeType: 'image/png',
+        base64: 'iVBORw==',
+        includeLogs: true,
+        webLogText: '2026-01-01T00:00:00.000+00:00 [JS] test',
+      },
+    ]);
+
+    // Bridge error breadcrumb on sendFeedbackEmail failure
+    bridge.sendFeedbackEmail = async () => {
+      throw new Error('NO_EMAIL_APP');
+    };
+    await expect(
+      host.device.sendFeedbackEmail?.({
+        email: 'agent@example.com',
+        subject: 'minibook: [v0.2.9] Test',
+        body: 'Body',
+        includeLogs: true,
+      }),
+    ).rejects.toThrow('NO_EMAIL_APP');
+    expect(diags.some((d) => d.tag === 'BRIDGE' && d.message.includes('sendFeedbackEmail failed'))).toBe(
+      true,
+    );
   });
 });

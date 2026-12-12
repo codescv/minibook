@@ -8,6 +8,7 @@ import { useRouteStore } from './app/routes';
 import { useSettingsStore } from './host/HostContext';
 import { syncDocumentLang } from './i18n';
 import { useImportStore } from './library/ImportController';
+import { installWebDiagLog } from './settings/web-diag-log';
 import { useReadAloudStore } from './speech/ReadAloudController';
 import { useSpeechModelStore } from './speech/speech-model-store';
 
@@ -23,6 +24,7 @@ export function mountMiniBookApp(
   if (typeof window !== 'undefined') {
     window.__minibookMounted = false;
   }
+  installWebDiagLog();
   syncDocumentLang();
   useRouteStore.getState().reset();
   useSettingsStore.getState().reset();
@@ -190,3 +192,36 @@ export {
   type SupportedLocale,
   type I18nKey,
 } from './i18n';
+export {
+  AGENT_FEEDBACK_EMAIL_PLACEHOLDER,
+  AGENT_FEEDBACK_EMAIL_STORAGE_KEY,
+  AGENT_FEEDBACK_MAX_IMAGE_BYTES,
+  AGENT_FEEDBACK_PROJECT_ALIAS,
+  buildAgentFeedbackBody,
+  buildAgentFeedbackEmail,
+  buildAgentFeedbackSubject,
+  deriveFeedbackSummary,
+  isValidFeedbackEmail,
+  readAgentFeedbackAttachment,
+  readAgentFeedbackEmail,
+  sanitizeAttachmentName,
+  writeAgentFeedbackEmail,
+  type AgentFeedbackAttachment,
+  type AgentFeedbackEmail,
+  type AgentFeedbackEmailInput,
+} from './settings/agent-feedback';
+export {
+  WEB_DIAG_DEFAULT_EXPORT_MAX_BYTES,
+  WEB_DIAG_DEFAULT_WINDOW_MS,
+  WEB_DIAG_MAX_BYTES,
+  WEB_DIAG_MAX_ENTRIES,
+  exportRecentWebLogs,
+  formatLocalIsoTimestamp,
+  getWebDiagStats,
+  ingestBootDiagArrays,
+  installWebDiagLog,
+  recordWebDiag,
+  redactWebLog,
+  resetWebDiagLogForTests,
+  uninstallWebDiagLogForTests,
+} from './settings/web-diag-log';

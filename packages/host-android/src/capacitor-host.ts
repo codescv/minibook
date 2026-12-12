@@ -38,6 +38,8 @@ import {
   type PlatformHost,
   type RemoteSpeechEngineId,
   type SavedPosition,
+  type SendFeedbackEmailRequest,
+  type SendFeedbackEmailResult,
   type SpeechModelId,
   type SpeechModelStatus,
   type SpeechModelVariant,
@@ -62,7 +64,7 @@ import { FileLibraryStore } from './storage/FileLibraryStore.js';
 import { PluginByteSource } from './storage/PluginByteSource.js';
 import { base64ToBytes, bytesToBase64 } from './storage/base64.js';
 
-export const CAPACITOR_HOST_VERSION = '0.2.8';
+export const CAPACITOR_HOST_VERSION = '0.2.9';
 
 const SPEECH_CACHE_INDEX_PATH = 'speech-cache-index.json';
 const SPEECH_CACHE_SOFT_CAP_BYTES = 180 * 1024 * 1024; // < 200 MB native cap
@@ -82,6 +84,7 @@ export interface CapacitorHostOptions {
   readonly platform?: 'android' | 'ios';
   readonly appVersion?: string;
   readonly fetchImpl?: typeof fetch | null;
+  readonly onDiagnostic?: (tag: string, message: string) => void;
   readonly edgeProvider?: {
     synthesize(
       req: { readonly voiceId: string; readonly text: string; readonly lang?: string },
@@ -218,6 +221,18 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
     }
   }
 
+  function logBridgeError(tag: string, message: string): void {
+    try {
+      options?.onDiagnostic?.(tag, message);
+      const hook = (
+        globalThis as { __minibookRecordDiag?: (t: string, m: string) => void }
+      ).__minibookRecordDiag;
+      hook?.(tag, message);
+    } catch {
+      // never disrupt host callers
+    }
+  }
+
   function emitDedupedIncomingFiles(files: readonly NativePickedFile[]): void {
     const fresh: NativePickedFile[] = [];
     for (const f of files) {
@@ -260,7 +275,11 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
           putDerived: (name, chunk) => activeTicket.putDerived(name, chunk),
         });
         await hostObj.library.commitImport(ticket, inspected);
-      } catch {
+      } catch (err) {
+        logBridgeError(
+          'IMPORT',
+          `autoImport(${picked.name}) failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
         if (ticket) {
           await ticket.abort().catch(() => undefined);
         } else if (!picked.tempPath.startsWith('userbooks/')) {
@@ -351,7 +370,12 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
       };
       emit({ type: 'device-changed', device: fetched });
     })
-    .catch(() => undefined);
+    .catch((err: unknown) => {
+      logBridgeError(
+        'BRIDGE',
+        `device.info failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 
   async function attachNativeEventsIfNeeded(): Promise<void> {
     if (nativeListenersAttached) return;
@@ -378,7 +402,11 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
       if (pending.length > 0) {
         emitDedupedIncomingFiles(pending);
       }
-    } catch {
+    } catch (err) {
+      logBridgeError(
+        'BRIDGE',
+        `attachNativeEvents failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
       nativeListenersAttached = false;
     }
   }
@@ -939,6 +967,45 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
 
       setUiLanguage(lang: UiLanguage): Promise<void> {
         return plugin.setUiLanguage({ lang });
+      },
+
+      async sendFeedbackEmail(
+        req: SendFeedbackEmailRequest,
+      ): Promise<SendFeedbackEmailResult> {
+        try {
+          const res = await plugin.sendFeedbackEmail({
+            email: req.email,
+            subject: req.subject,
+            body: req.body,
+            ...(req.attachment
+              ? {
+                  fileName: req.attachment.fileName,
+                  mimeType: req.attachment.mimeType,
+                  base64: req.attachment.base64,
+                }
+              : {}),
+            ...(req.includeLogs !== undefined ? { includeLogs: req.includeLogs } : {}),
+            ...(req.webLogText ? { webLogText: req.webLogText } : {}),
+          });
+          if (!res || typeof res !== 'object') {
+            return { ok: true, mode: 'email' };
+          }
+          if (res.ok === false) {
+            return { ok: false, mode: res.mode ?? 'cancelled' };
+          }
+          return {
+            ok: true,
+            mode: res.mode ?? 'email',
+            ...(res.copiedRecipient ? { copiedRecipient: true } : {}),
+            ...(res.attachmentDropped ? { attachmentDropped: true } : {}),
+          };
+        } catch (err) {
+          logBridgeError(
+            'BRIDGE',
+            `sendFeedbackEmail failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          throw err;
+        }
       },
     },
 
