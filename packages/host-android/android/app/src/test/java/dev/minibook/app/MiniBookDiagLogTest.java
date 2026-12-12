@@ -163,6 +163,56 @@ public class MiniBookDiagLogTest {
         assertTrue(filtered.get(2).contains("01-01 00:01:10.500"));
     }
 
+    @Test
+    public void redactsRawMultilineMessagesAndReportTitlesBeforeCollapsingNewlines() {
+        MiniBookDiagLog log = new MiniBookDiagLog(MiniBookDiagLog.MAX_ENTRIES, MiniBookDiagLog.MAX_BYTES);
+        TimeZone tz = TimeZone.getTimeZone("UTC");
+        long now = 1_770_000_000_000L;
+
+        log.log(
+            "BRIDGE",
+            "err\npassword=nlPw\nBearer abcdefghijkl1234\nBasic dXNlcjpwYXNzMTIz\n"
+                + "token=nlTok12345\nhttps://u:nlUrlPw@dav.example.org/x\n"
+                + "AIzaSyMultilineKey1234567890abcd\napi_key=nlApiKey99\nsecret: 'quotedSec'",
+            now,
+            tz
+        );
+
+        List<String> lines = log.recentLinesSnapshot(1);
+        assertEquals(1, lines.size());
+        String line = lines.get(0);
+        for (String leak : new String[] {
+            "nlPw",
+            "abcdefghijkl1234",
+            "dXNlcjpwYXNzMTIz",
+            "nlTok12345",
+            "nlUrlPw",
+            "AIzaSyMultilineKey1234567890abcd",
+            "nlApiKey99",
+            "quotedSec"
+        }) {
+            assertFalse("Unexpected secret leak in ring line: " + leak, line.contains(leak));
+        }
+        assertTrue(line.contains("password=<redacted>"));
+        assertTrue(line.contains("Bearer <redacted>"));
+        assertTrue(line.contains("Basic <redacted>"));
+        assertTrue(line.contains("token=nlTo\u2026"));
+        assertTrue(line.contains("https://u:<redacted>@dav.example.org/x"));
+        assertTrue(line.contains("api_key=<redacted>"));
+        assertTrue(line.contains("secret: '<redacted>'"));
+
+        MiniBookDiagLog.ReportInput in = new MiniBookDiagLog.ReportInput();
+        in.subject = "minibook: [v0.2.9] err\npassword=subjSecret";
+        in.userTitle = "title\ntoken=titleTok12345";
+        in.nowMs = now;
+        in.timeZone = tz;
+        String report = log.buildFeedbackReport(in);
+        assertFalse(report.contains("subjSecret"));
+        assertFalse(report.contains("titleTok12345"));
+        assertTrue(report.contains("password=<redacted>"));
+        assertTrue(report.contains("token=titl\u2026"));
+    }
+
     private static String repeat(char c, int count) {
         char[] arr = new char[count];
         Arrays.fill(arr, c);

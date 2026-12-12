@@ -3,6 +3,7 @@ package dev.minibook.app;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -38,7 +39,7 @@ final class AndroidLogcatReader implements ProcessLogcatReader {
         Process process = null;
         Thread watchdog = null;
         final AtomicBoolean done = new AtomicBoolean(false);
-        List<String> rawLines = new ArrayList<>();
+        ArrayDeque<String> rawLines = new ArrayDeque<>();
         try {
             ProcessBuilder pb = new ProcessBuilder(
                 "logcat",
@@ -73,10 +74,10 @@ final class AndroidLogcatReader implements ProcessLogcatReader {
             )) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    rawLines.add(line);
                     if (rawLines.size() >= maxRawLines) {
-                        break;
+                        rawLines.removeFirst();
                     }
+                    rawLines.addLast(line);
                 }
             }
 
@@ -107,7 +108,7 @@ final class AndroidLogcatReader implements ProcessLogcatReader {
         }
 
         return filterThreadtimeLines(
-            rawLines,
+            new ArrayList<>(rawLines),
             System.currentTimeMillis(),
             windowMs,
             MAX_LOGCAT_BYTES,

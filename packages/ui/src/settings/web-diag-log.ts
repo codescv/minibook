@@ -17,28 +17,43 @@ const ELLIPSIS = '\u2026';
 const TOKEN_PREFIX_CHARS = 4;
 
 const SECRET_KEY =
-  '(?:[A-Za-z0-9]+[_-])*(?:pass|password|passwd|pwd|passphrase|psk|secret|client_secret|access_token|refresh_token|id_token|device_token|api_key|api-key|apikey|x_api_key|x-api-key|x_goog_api_key|x-goog-api-key|pin)';
-const UNQUOTED_VALUE = '(?:(?!\\\\n)[^\\s&;,"\'()}\\]])+';
+  '(?:[A-Za-z0-9]+[_-])*(?:pass|password|passwd|pwd|passphrase|psk|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|device[_-]?token|auth[_-]?token|api[_-]?key|apikey|x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|pin)';
+const UNQUOTED_VALUE = '(?:[^\\s&;,"\'()}\\]\\\\]+|\\\\(?!n))+';
+const DQ_INNER = '[^"\\\\]*(?:\\\\.[^"\\\\]*)*';
+const SQ_INNER = "[^'\\\\]*(?:\\\\.[^'\\\\]*)*";
+const ESC_BOUNDARY = '(?:(?<=\\\\n)|\\b)';
+const ESC_KEY_LEAD = '(?:(?<=\\\\n)|(?<![A-Za-z0-9_-]))';
 
-const WIFI_PASSWORD_RE = /(WIFI:(?:[A-Za-z]{1,8}:(?:\\.|[^;\\])*;)*?P:)(?:\\.|[^;\\])*/gi;
-const URL_CREDENTIAL_RE = /\b(https?|ftps?|webdavs?|wss?):\/\/([^/\s:@]+):([^/\s@]+)@/gi;
-const AUTH_HEADER_RE = new RegExp(
-  `(Authorization\\s*:\\s*(?:Bearer|Basic)\\s+)(?!<redacted>)${UNQUOTED_VALUE}`,
+const WIFI_PASSWORD_RE = /(WIFI:(?:[A-Za-z]{1,8}:[^;\\]*(?:\\.[^;\\]*)*;)*?P:)[^;\\]*(?:\\.[^;\\]*)*/gi;
+const URL_CREDENTIAL_RE = new RegExp(
+  `${ESC_BOUNDARY}(https?|ftps?|webdavs?|wss?)://([^/\\s:@]+):([^/\\s@]+)@`,
   'gi',
 );
-const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}/gi;
-const JSON_SECRET_RE = new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"`, 'gi');
+const AUTH_HEADER_RE = new RegExp(
+  `${ESC_KEY_LEAD}(Authorization\\s*:\\s*(?:Bearer|Basic)\\s+)(?!<redacted>)${UNQUOTED_VALUE}`,
+  'gi',
+);
+const AUTH_SCHEME_RE = new RegExp(
+  `${ESC_BOUNDARY}(Bearer|Basic)\\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}`,
+  'gi',
+);
+const JSON_SECRET_DQ_RE = new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"${DQ_INNER}"`, 'gi');
+const JSON_SECRET_SQ_RE = new RegExp(`('${SECRET_KEY}'\\s*:\\s*)'${SQ_INNER}'`, 'gi');
 const KV_SECRET_RE = new RegExp(
-  `(^|[^A-Za-z0-9_-])(${SECRET_KEY})(\\s*[=:]\\s*)(?!<redacted>)${UNQUOTED_VALUE}`,
+  `${ESC_KEY_LEAD}(${SECRET_KEY})(\\s*[=:]\\s*)(?:"(${DQ_INNER})"|'(${SQ_INNER})'|(?!<redacted>)(${UNQUOTED_VALUE}))`,
   'gi',
 );
 const QUERY_SECRET_RE = new RegExp(
-  `([?&])(key|api_key|apikey|access_token|refresh_token|id_token|client_secret|password|passwd|pwd|secret|code)=(?!<redacted>)(?:(?!\\\\n)[^\\s&#,"'()}\\]])+`,
+  `([?&])(key|api_key|apikey|access_token|refresh_token|id_token|client_secret|password|passwd|pwd|secret|code)=(?!<redacted>)(?:[^\\s&#,"'()}\\]\\\\]+|\\\\(?!n))+`,
   'gi',
 );
-const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{20,}\b/g;
-const JSON_TOKEN_RE = /("(?:tok|token)"\s*:\s*)"((?:\\.|[^"\\])*)"/gi;
-const KV_TOKEN_RE = new RegExp(`(^|[^A-Za-z0-9_-])(tok|token)(\\s*=\\s*)(${UNQUOTED_VALUE})`, 'gi');
+const GOOGLE_API_KEY_RE = new RegExp(`${ESC_BOUNDARY}AIza[0-9A-Za-z_-]{20,}(?![0-9A-Za-z_-])`, 'g');
+const JSON_TOKEN_DQ_RE = new RegExp(`("(?:tok|token)"\\s*:\\s*)"(${DQ_INNER})"`, 'gi');
+const JSON_TOKEN_SQ_RE = new RegExp(`('(?:tok|token)'\\s*:\\s*)'(${SQ_INNER})'`, 'gi');
+const KV_TOKEN_RE = new RegExp(
+  `${ESC_KEY_LEAD}(tok|token)(?:(\\s*=\\s*)(?:"(${DQ_INNER})"|'(${SQ_INNER})'|(${UNQUOTED_VALUE}))|(\\s*:\\s*)(?:"(${DQ_INNER})"|'(${SQ_INNER})'))`,
+  'gi',
+);
 
 const encoder = new TextEncoder();
 
@@ -75,14 +90,47 @@ export function redactWebLog(input: string): string {
   s = s.replace(URL_CREDENTIAL_RE, `$1://$2:${REDACTED}@`);
   s = s.replace(AUTH_HEADER_RE, `$1${REDACTED}`);
   s = s.replace(AUTH_SCHEME_RE, `$1 ${REDACTED}`);
-  s = s.replace(JSON_SECRET_RE, `$1"${REDACTED}"`);
-  s = s.replace(KV_SECRET_RE, `$1$2$3${REDACTED}`);
+  s = s.replace(JSON_SECRET_DQ_RE, `$1"${REDACTED}"`);
+  s = s.replace(JSON_SECRET_SQ_RE, `$1'${REDACTED}'`);
+  s = s.replace(
+    KV_SECRET_RE,
+    (
+      _m,
+      key: string,
+      sep: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+    ) => {
+      if (dqVal !== undefined) return `${key}${sep}"${REDACTED}"`;
+      if (sqVal !== undefined) return `${key}${sep}'${REDACTED}'`;
+      return `${key}${sep}${REDACTED}`;
+    },
+  );
   s = s.replace(QUERY_SECRET_RE, `$1$2=${REDACTED}`);
   s = s.replace(GOOGLE_API_KEY_RE, REDACTED);
-  s = s.replace(JSON_TOKEN_RE, (_m, prefix: string, tok: string) => `${prefix}"${tokenPrefix(tok)}"`);
+  s = s.replace(JSON_TOKEN_DQ_RE, (_m, prefix: string, tok: string) => `${prefix}"${tokenPrefix(tok)}"`);
+  s = s.replace(JSON_TOKEN_SQ_RE, (_m, prefix: string, tok: string) => `${prefix}'${tokenPrefix(tok)}'`);
   s = s.replace(
     KV_TOKEN_RE,
-    (_m, lead: string, key: string, eq: string, tok: string) => `${lead}${key}${eq}${tokenPrefix(tok)}`,
+    (
+      _m,
+      key: string,
+      eqSep: string | undefined,
+      eqDq: string | undefined,
+      eqSq: string | undefined,
+      eqUnq: string | undefined,
+      colSep: string | undefined,
+      colDq: string | undefined,
+      colSq: string | undefined,
+    ) => {
+      if (eqSep !== undefined) {
+        if (eqDq !== undefined) return `${key}${eqSep}"${tokenPrefix(eqDq)}"`;
+        if (eqSq !== undefined) return `${key}${eqSep}'${tokenPrefix(eqSq)}'`;
+        return `${key}${eqSep}${tokenPrefix(eqUnq ?? '')}`;
+      }
+      if (colDq !== undefined) return `${key}${colSep ?? ':'}"${tokenPrefix(colDq)}"`;
+      return `${key}${colSep ?? ':'}'${tokenPrefix(colSq ?? '')}'`;
+    },
   );
   return s;
 }
@@ -172,9 +220,9 @@ let onUnhandledRejection: ((event: PromiseRejectionEvent) => void) | null = null
 let onCspViolation: ((event: Event) => void) | null = null;
 
 function pushEntry(tag: string, rawMessage: string, epochMs: number): void {
-  const singleLine = rawMessage.replace(/\r\n|\r|\n/g, '\\n');
-  const redacted = redactWebLog(singleLine);
-  const capped = truncateSurrogateSafe(redacted, WEB_DIAG_MAX_MESSAGE_CHARS);
+  const redacted = redactWebLog(rawMessage);
+  const singleLine = redacted.replace(/\r\n|\r|\n/g, '\\n');
+  const capped = truncateSurrogateSafe(singleLine, WEB_DIAG_MAX_MESSAGE_CHARS);
   const line = `${formatLocalIsoTimestamp(epochMs)} [${sanitizeTag(tag)}] ${capped}`;
   const bytes = encoder.encode(line).byteLength + 1;
 
@@ -259,6 +307,13 @@ export function installWebDiagLog(): void {
       pushEntry('JS_REJ', stringifyArg(event.reason), Date.now());
     };
     onCspViolation = (event: Event) => {
+      if (
+        Array.isArray(window.__minibookCSPViolations) &&
+        window.__minibookCSPViolations.length > ingestedCspCount
+      ) {
+        ingestBootDiagArrays(Date.now());
+        return;
+      }
       const csp = event as SecurityPolicyViolationEvent;
       const detail = `${csp.violatedDirective || 'csp'}:${csp.blockedURI || ''}`;
       pushEntry('CSP', detail, Date.now());

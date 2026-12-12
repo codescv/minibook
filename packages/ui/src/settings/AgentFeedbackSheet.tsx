@@ -152,6 +152,12 @@ export function AgentFeedbackSheet({
     setInlineNotice(null);
     onEmailChanged?.(persisted);
 
+    const isNativeMobile = host.info.platform === 'android' || host.info.platform === 'ios';
+    const shouldInvokeNative =
+      isNativeMobile &&
+      typeof host.device.sendFeedbackEmail === 'function' &&
+      (Boolean(attachment) || includeLogs);
+
     const deviceHint = formatDeviceHint(host.info.device);
     const feedback = buildAgentFeedbackEmail(
       {
@@ -161,17 +167,11 @@ export function AgentFeedbackSheet({
         version: appVersion,
         platform: host.info.platform,
         ...(deviceHint ? { device: deviceHint } : {}),
-        includeLogs,
+        includeLogs: shouldInvokeNative && includeLogs,
         defaultSummary: t('feedbackDefaultSummary'),
       },
       attachment,
     );
-
-    const isNativeMobile = host.info.platform === 'android' || host.info.platform === 'ios';
-    const shouldInvokeNative =
-      isNativeMobile &&
-      typeof host.device.sendFeedbackEmail === 'function' &&
-      (Boolean(attachment) || includeLogs);
 
     setSending(true);
     try {

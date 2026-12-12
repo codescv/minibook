@@ -85,9 +85,9 @@ final class MiniBookDiagLog {
 
     synchronized void log(String tag, String message, long epochMs, TimeZone tz) {
         String cleanTag = sanitizeTag(tag);
-        String singleLine = collapseNewlines(message);
-        String redacted = DiagnosticLogRedactor.redact(singleLine);
-        String capped = truncateSurrogateSafe(redacted, MAX_MESSAGE_CHARS);
+        String redacted = DiagnosticLogRedactor.redact(message == null ? "" : message);
+        String singleLine = collapseNewlines(redacted);
+        String capped = truncateSurrogateSafe(singleLine, MAX_MESSAGE_CHARS);
         String line = formatIsoLocal(epochMs, tz) + " [" + cleanTag + "] " + capped;
         int bytes = line.getBytes(StandardCharsets.UTF_8).length + 1;
 
@@ -162,13 +162,13 @@ final class MiniBookDiagLog {
         header.append("# MiniBook Diagnostic Log\n");
         if (input.subject != null && !input.subject.trim().isEmpty()) {
             header.append("Subject: ")
-                .append(DiagnosticLogRedactor.redact(collapseNewlines(input.subject.trim())))
+                .append(collapseNewlines(DiagnosticLogRedactor.redact(input.subject.trim())))
                 .append('\n');
         }
         header.append("Project: minibook\n");
         if (input.userTitle != null && !input.userTitle.trim().isEmpty()) {
             header.append("User Title: ")
-                .append(DiagnosticLogRedactor.redact(collapseNewlines(input.userTitle.trim())))
+                .append(collapseNewlines(DiagnosticLogRedactor.redact(input.userTitle.trim())))
                 .append('\n');
         }
         if (input.userDescription != null && !input.userDescription.trim().isEmpty()) {
