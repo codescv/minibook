@@ -203,6 +203,45 @@ export function buildFrameUserStylesheet(options: {
     }
   `;
 
+  const htmlScrollRules = isEink
+    ? `
+      overflow: hidden !important;
+      touch-action: none;
+    `
+    : `
+      overflow-x: auto !important;
+      overflow-y: hidden !important;
+      scroll-snap-type: x mandatory;
+      overscroll-behavior-x: auto;
+      overscroll-behavior-y: none;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      touch-action: pan-x;
+    `;
+
+  const nativeScrollExtras = isEink
+    ? ''
+    : `
+    html::-webkit-scrollbar {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+    html[data-mb-single-page="1"] {
+      overflow-x: hidden !important;
+      touch-action: none;
+      scroll-snap-type: none;
+    }
+    html[data-mb-selection-lock="1"] {
+      overflow-x: hidden !important;
+      touch-action: none !important;
+      scroll-snap-type: none !important;
+    }
+    html[data-mb-snap-paused="1"] {
+      scroll-snap-type: none !important;
+    }
+    `;
+
   return `
     ${literataFontCss}
     html {
@@ -210,15 +249,15 @@ export function buildFrameUserStylesheet(options: {
       height: ${geom.Vh}px !important;
       margin: 0 !important;
       padding: 0 !important;
-      overflow: hidden !important;
+      ${htmlScrollRules}
       -webkit-text-size-adjust: 100%;
       text-size-adjust: 100%;
-      touch-action: none;
       background-color: ${colors.bg} !important;
       color: ${colors.fg} !important;
       font-size: ${geom.fontSizePx}px !important;
       position: relative;
     }
+    ${nativeScrollExtras}
     ${layoutBodyRules}
     ${paragraphRules}
     h1, h2, h3, h4, h5, h6 {

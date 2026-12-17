@@ -785,4 +785,101 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
     expect(closingBarCount).toBe(1);
     await expect(page.locator('.mb-tts-bar')).toHaveCount(0);
   });
+
+  test('[v0.2.11] enables native 120Hz CSS scroll-snap in normal mode, syncs native scroll settles, hides covered Library GPU layer, and keeps E-Ink zero-scroll', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 393, height: 852 });
+    await page.goto('/?book=b_long40k&theme=paper');
+    await page.waitForSelector('iframe.mb-reader-frame[data-frame-role="active"]');
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          );
+          return f?.contentDocument?.body?.textContent?.includes('Paragraph 1.') ?? false;
+        }),
+      )
+      .toBe(true);
+
+    // 1. Normal mode: native scroll-snap + per-page snap stops + strict iframe containment
+    const snapCheck = await page.evaluate(() => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      const fDoc = f.contentDocument!;
+      const cs = fDoc.defaultView!.getComputedStyle(fDoc.documentElement);
+      const track = fDoc.getElementById('mb-snap-track');
+      const firstStop = track?.firstElementChild as HTMLElement | null;
+      const stopCs = firstStop ? fDoc.defaultView!.getComputedStyle(firstStop) : null;
+      const frameCs = window.getComputedStyle(f);
+      return {
+        overflowX: cs.overflowX,
+        scrollSnapType: cs.scrollSnapType,
+        touchAction: cs.touchAction,
+        stopCount: track?.children.length ?? 0,
+        stopAlign: stopCs?.scrollSnapAlign ?? '',
+        stopStop: stopCs?.scrollSnapStop ?? '',
+        frameContain: frameCs.contain,
+        Vw: parseFloat(f.style.width),
+      };
+    });
+    expect(snapCheck.overflowX).toBe('auto');
+    expect(snapCheck.scrollSnapType).toContain('x');
+    expect(snapCheck.scrollSnapType).toContain('mandatory');
+    expect(snapCheck.touchAction).toBe('pan-x');
+    expect(snapCheck.stopCount).toBeGreaterThan(2);
+    expect(snapCheck.stopAlign).toContain('start');
+    expect(snapCheck.stopStop).toBe('always');
+    expect(snapCheck.frameContain).toContain('strict');
+
+    // 2. Covered Library layer drops out of live GPU compositing once Reader transition settles
+    await expect
+      .poll(async () =>
+        page.locator('.mb-screen-library').evaluate((el) => ({
+          hidden: el.getAttribute('data-hidden'),
+          vis: window.getComputedStyle(el).visibility,
+        })),
+      )
+      .toEqual({ hidden: 'true', vis: 'hidden' });
+
+    // 3. Native compositor horizontal scroll settles via onNativePageSettled and updates caption
+    const captionBefore = (await page.locator('.mb-page-caption').textContent())?.trim() ?? '';
+    await page.evaluate((vw) => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      const fDoc = f.contentDocument!;
+      fDoc.documentElement.scrollLeft = vw;
+      fDoc.dispatchEvent(new Event('scroll'));
+      fDoc.dispatchEvent(new Event('scrollend'));
+    }, snapCheck.Vw);
+
+    await expect
+      .poll(async () => ((await page.locator('.mb-page-caption').textContent()) ?? '').trim())
+      .not.toBe(captionBefore);
+
+    // 4. E-Ink mode keeps strict overflow:hidden + touch-action:none + zero snap markers
+    await page.goto('/?book=b_long40k&eink=on');
+    await page.waitForSelector('iframe.mb-reader-frame[data-frame-role="active"]');
+    const einkCheck = await page.evaluate(() => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      const fDoc = f.contentDocument!;
+      const cs = fDoc.defaultView!.getComputedStyle(fDoc.documentElement);
+      return {
+        overflowX: cs.overflowX,
+        touchAction: cs.touchAction,
+        hasSnapTrack: fDoc.getElementById('mb-snap-track') !== null,
+      };
+    });
+    expect(einkCheck).toEqual({
+      overflowX: 'hidden',
+      touchAction: 'none',
+      hasSnapTrack: false,
+    });
+  });
 });

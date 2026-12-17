@@ -68,6 +68,12 @@ body,
   transform: scale(0.965);
   opacity: var(--mb-opacity-zero);
   pointer-events: none;
+  will-change: auto;
+}
+
+.mb-screen-library[data-hidden="true"] {
+  visibility: hidden;
+  will-change: auto;
 }
 
 .mb-screen-library[data-transition="covered-settings"],
@@ -990,6 +996,11 @@ body,
   border: none;
   background-color: transparent;
   display: block;
+  contain: strict;
+}
+
+.mb-reader-frame[data-dragging="true"] {
+  will-change: transform;
 }
 
 .mb-reader-frame[data-frame-role="prev"],

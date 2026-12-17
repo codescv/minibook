@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactElement,
@@ -43,6 +44,17 @@ export interface ReaderScreenProps {
 
 function readSafeInsets(el: HTMLElement | null): { safeTop: number; safeBottom: number } {
   if (!el || typeof window === 'undefined') return { safeTop: 0, safeBottom: 0 };
+  // Fast zero-DOM path: native iOS/Android hosts inject numeric `px` custom properties directly on `:root`
+  const rootStyle = el.ownerDocument.documentElement.style;
+  const rawTop = rootStyle.getPropertyValue('--m-safe-top').trim();
+  const rawBottom = rootStyle.getPropertyValue('--m-safe-bottom').trim();
+  const pxRe = /^\d+(?:\.\d+)?px$/;
+  if (pxRe.test(rawTop) && pxRe.test(rawBottom)) {
+    return {
+      safeTop: parseFloat(rawTop) || 0,
+      safeBottom: parseFloat(rawBottom) || 0,
+    };
+  }
   const probe = el.ownerDocument.createElement('div');
   probe.style.cssText =
     'position:fixed;visibility:hidden;pointer-events:none;padding-top:var(--m-safe-top,0px);padding-bottom:var(--m-safe-bottom,0px);';
@@ -96,7 +108,13 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
    * eliminating cumulative backward page-boundary rounding drift.
    */
   const readingAnchorRef = useRef<Locator>({ section: 0, offset: 0 });
+  const pendingAnchorRef = useRef<{ unit: FilledFrameUnit; page: number } | null>(null);
+  const prerenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayoutFnRef = useRef<() => void>(() => {});
+  const liveSettingsRef = useRef(settings);
+  liveSettingsRef.current = settings;
+  const liveIsEinkRef = useRef(isEink);
+  liveIsEinkRef.current = isEink;
 
   const [session, setSession] = useState<BookSession | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -104,6 +122,8 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   const [unitIndex, setUnitIndex] = useState<number>(0);
   const [pageIndex, setPageIndex] = useState<number>(0);
   const [pageCount, setPageCount] = useState<number>(1);
+  const [layoutVersion, setLayoutVersion] = useState<number>(0);
+  const [anchorVersion, setAnchorVersion] = useState<number>(0);
   const [rightMarginPx, setRightMarginPx] = useState<number>(32);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [selectionState, setSelectionState] = useState<{ text: string; locator: Locator } | null>(null);
@@ -116,6 +136,18 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   } | null>(null);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPendingAnchor = useCallback((): Locator => {
+    const pending = pendingAnchorRef.current;
+    if (pending && frameManagerRef.current?.getActive() === pending.unit) {
+      const resolved = pending.unit.paginator.firstVisibleLocator(pending.page);
+      readingAnchorRef.current = resolved;
+      pendingAnchorRef.current = null;
+      return resolved;
+    }
+    pendingAnchorRef.current = null;
+    return readingAnchorRef.current;
+  }, []);
 
   useEffect(() => {
     void host.device.setImmersive(true).catch(() => {});
@@ -169,10 +201,41 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const mgr = frameManagerRef.current;
       if (!stage || !mgr) return null;
 
+      if (prerenderTimerRef.current) {
+        clearTimeout(prerenderTimerRef.current);
+        prerenderTimerRef.current = null;
+      }
+      pendingAnchorRef.current = null;
+
       let chosenDoc: SectionDoc;
       let chosenUnitIdx = options?.targetUnitIndex ?? 0;
+      const prewarmed = mgr.findPrewarmedDoc(targetSection, {
+        ...(options?.targetUnitIndex !== undefined
+          ? { targetUnitIndex: options.targetUnitIndex }
+          : {}),
+        ...(options?.targetOffset !== undefined ? { targetOffset: options.targetOffset } : {}),
+        ...(options?.targetEndOfSection !== undefined
+          ? { targetEndOfSection: options.targetEndOfSection }
+          : {}),
+      });
 
-      if (sess.loadSectionUnits && (options?.targetOffset !== undefined || options?.targetEndOfSection)) {
+      if (prewarmed) {
+        chosenDoc = prewarmed;
+        if (options?.targetUnitIndex !== undefined) {
+          chosenUnitIdx = options.targetUnitIndex;
+        } else if (options?.targetEndOfSection && prewarmed.units && prewarmed.units.length > 0) {
+          chosenUnitIdx = Math.max(0, prewarmed.units.length - 1);
+        } else if (prewarmed.units && prewarmed.units.length > 0) {
+          const matchedIdx = prewarmed.units.findIndex(
+            (u) => u.start === prewarmed.unit.start && u.end === prewarmed.unit.end,
+          );
+          if (matchedIdx >= 0) chosenUnitIdx = matchedIdx;
+        }
+      } else if (
+        sess.loadSectionUnits &&
+        options?.targetUnitIndex === undefined &&
+        (options?.targetOffset !== undefined || options?.targetEndOfSection)
+      ) {
         const allUnits = await sess.loadSectionUnits(targetSection);
         if (options.targetEndOfSection) {
           chosenUnitIdx = Math.max(0, allUnits.length - 1);
@@ -187,20 +250,31 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         chosenDoc = await sess.loadSection(targetSection, chosenUnitIdx);
       }
 
+      const curSettings = liveSettingsRef.current;
+      const curEink = liveIsEinkRef.current;
       const w = stage.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 393) || 393;
       const h = stage.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 852) || 852;
       const { safeTop, safeBottom } = readSafeInsets(stage);
 
-      const filled = await mgr.renderActive({
-        session: sess,
-        sectionDoc: chosenDoc,
-        settings,
-        isEink,
-        frameWidth: w,
-        frameHeight: h,
-        safeTop,
-        safeBottom,
-      });
+      let filled: FilledFrameUnit;
+      try {
+        filled = await mgr.renderActive({
+          session: sess,
+          sectionDoc: chosenDoc,
+          settings: curSettings,
+          isEink: curEink,
+          frameWidth: w,
+          frameHeight: h,
+          safeTop,
+          safeBottom,
+        });
+      } catch (err) {
+        mgr.resetEdgeTransforms();
+        throw err;
+      }
+      if (frameManagerRef.current !== mgr || sessionRef.current !== sess) {
+        return null;
+      }
       recordSectionDocLength(sess, filled.sectionDoc);
 
       const totalPages = filled.paginator.getPageCount();
@@ -211,7 +285,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         destPage = filled.paginator.pageOf(options.targetOffset);
       }
 
-      filled.paginator.goToPage(destPage, { animate: false, isEink });
+      filled.paginator.goToPage(destPage, { animate: false, isEink: curEink });
 
       if (!options?.preserveStickyAnchor) {
         readingAnchorRef.current =
@@ -224,95 +298,149 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       setUnitIndex(chosenUnitIdx);
       setPageIndex(destPage);
       setPageCount(totalPages);
+      setLayoutVersion((v) => v + 1);
       setRightMarginPx(filled.paginator.getGeometry().G / 2);
       setFinishedScreen(false);
       schedulePositionSave(sess, filled, readingAnchorRef.current);
 
-      if (options?.notifySpeechFollow) {
+      if (
+        options?.notifySpeechFollow &&
+        useReadAloudStore.getState().active &&
+        useReadAloudStore.getState().bookId === bookId
+      ) {
         const { startLoc, endOffset } = computePageRange(filled, destPage);
         readAloud.notifyManualPageTurn(startLoc, endOffset);
       }
 
-      // Asynchronously pre-render next and (in normal mode) prev adjacent units for instant & 1:1 edge-drag chapter turns (`§6.1`)
-      const totalUnits = chosenDoc.units?.length ?? 1;
-      const nextUnitSameSec = chosenUnitIdx + 1 < totalUnits ? chosenUnitIdx + 1 : null;
-      const nextSection =
-        nextUnitSameSec !== null
-          ? targetSection
-          : sess.spine.find((s) => s.index > targetSection && s.linear)?.index ?? null;
-      if (nextSection !== null) {
-        void sess
-          .loadSection(nextSection, nextUnitSameSec ?? 0)
-          .then((adjDoc) =>
-            mgr.prerenderAdjacent(
-              {
-                session: sess,
-                sectionDoc: adjDoc,
-                settings,
-                isEink,
-                frameWidth: w,
-                frameHeight: h,
-                safeTop,
-                safeBottom,
-              },
-              'next',
-            ),
-          )
-          .catch(() => {});
-      } else {
-        mgr.clearNeighbor('next');
-      }
+      // Defer neighbor iframe pre-rendering until after chapter slide animation settles so
+      // DOMParser + multicol layout never competes with the 120Hz promote transition.
+      // Always read live settings/dimensions/insets at execution time to avoid stale closures.
+      const scheduleNeighbors = (): void => {
+        const liveStage = stageRef.current;
+        if (!liveStage || frameManagerRef.current !== mgr || sessionRef.current !== sess) return;
+        const liveSettings = liveSettingsRef.current;
+        const liveEink = liveIsEinkRef.current;
+        const liveW =
+          liveStage.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 393) || 393;
+        const liveH =
+          liveStage.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 852) || 852;
+        const liveInsets = readSafeInsets(liveStage);
 
-      if (!isEink) {
-        const prevUnitSameSec = chosenUnitIdx > 0 ? chosenUnitIdx - 1 : null;
-        const prevSection =
-          prevUnitSameSec !== null
+        const totalUnits = chosenDoc.units?.length ?? 1;
+        const nextUnitSameSec = chosenUnitIdx + 1 < totalUnits ? chosenUnitIdx + 1 : null;
+        const nextSection =
+          nextUnitSameSec !== null
             ? targetSection
-            : [...sess.spine].reverse().find((s) => s.index < targetSection && s.linear)?.index ??
-              null;
-        if (prevSection !== null) {
-          void (async () => {
-            try {
-              let prevDoc: SectionDoc;
-              if (prevUnitSameSec !== null) {
-                prevDoc = await sess.loadSection(prevSection, prevUnitSameSec);
-              } else if (sess.loadSectionUnits) {
-                const prevUnits = await sess.loadSectionUnits(prevSection);
-                prevDoc = prevUnits[Math.max(0, prevUnits.length - 1)]!;
-              } else {
-                prevDoc = await sess.loadSection(prevSection, 0);
-              }
-              await mgr.prerenderAdjacent(
+            : sess.spine.find((s) => s.index > targetSection && s.linear)?.index ?? null;
+        if (nextSection !== null) {
+          void sess
+            .loadSection(nextSection, nextUnitSameSec ?? 0)
+            .then((adjDoc) =>
+              mgr.prerenderAdjacent(
                 {
                   session: sess,
-                  sectionDoc: prevDoc,
-                  settings,
-                  isEink,
-                  frameWidth: w,
-                  frameHeight: h,
-                  safeTop,
-                  safeBottom,
+                  sectionDoc: adjDoc,
+                  settings: liveSettings,
+                  isEink: liveEink,
+                  frameWidth: liveW,
+                  frameHeight: liveH,
+                  safeTop: liveInsets.safeTop,
+                  safeBottom: liveInsets.safeBottom,
                 },
-                'prev',
-              );
-            } catch {
-              // Non-fatal pre-render failure
-            }
-          })();
+                'next',
+              ),
+            )
+            .catch(() => {});
+        } else {
+          mgr.clearNeighbor('next');
+        }
+
+        if (!liveEink) {
+          const prevUnitSameSec = chosenUnitIdx > 0 ? chosenUnitIdx - 1 : null;
+          const prevSection =
+            prevUnitSameSec !== null
+              ? targetSection
+              : [...sess.spine].reverse().find((s) => s.index < targetSection && s.linear)?.index ??
+                null;
+          if (prevSection !== null) {
+            void (async () => {
+              try {
+                let prevDoc: SectionDoc;
+                if (prevUnitSameSec !== null) {
+                  prevDoc = await sess.loadSection(prevSection, prevUnitSameSec);
+                } else if (sess.loadSectionUnits) {
+                  const prevUnits = await sess.loadSectionUnits(prevSection);
+                  prevDoc = prevUnits[Math.max(0, prevUnits.length - 1)]!;
+                } else {
+                  prevDoc = await sess.loadSection(prevSection, 0);
+                }
+                await mgr.prerenderAdjacent(
+                  {
+                    session: sess,
+                    sectionDoc: prevDoc,
+                    settings: liveSettings,
+                    isEink: liveEink,
+                    frameWidth: liveW,
+                    frameHeight: liveH,
+                    safeTop: liveInsets.safeTop,
+                    safeBottom: liveInsets.safeBottom,
+                  },
+                  'prev',
+                );
+              } catch {
+                // Non-fatal pre-render failure
+              }
+            })();
+          } else {
+            mgr.clearNeighbor('prev');
+          }
         } else {
           mgr.clearNeighbor('prev');
         }
-      } else {
-        mgr.clearNeighbor('prev');
-      }
+      };
+
+      prerenderTimerRef.current = setTimeout(() => {
+        prerenderTimerRef.current = null;
+        scheduleNeighbors();
+      }, curEink ? 20 : 220);
 
       return filled;
     },
-    [settings, isEink, schedulePositionSave, readAloud],
+    [bookId, schedulePositionSave, readAloud],
+  );
+
+  const handleNativePageSettled = useCallback(
+    (settledPage: number): void => {
+      const sess = sessionRef.current;
+      const active = frameManagerRef.current?.getActive();
+      if (!sess || !active) return;
+
+      setSearchHighlight(null);
+      if (useRouteStore.getState().chromeOpen) {
+        useRouteStore.getState().setChromeOpen(false);
+      }
+
+      const startLoc = active.paginator.firstVisibleLocator(settledPage);
+      readingAnchorRef.current = startLoc;
+      pendingAnchorRef.current = null;
+      setPageIndex(settledPage);
+      schedulePositionSave(sess, active, startLoc);
+
+      const ra = useReadAloudStore.getState();
+      if (ra.active && ra.bookId === bookId) {
+        const total = active.paginator.getPageCount();
+        const endOffset =
+          settledPage + 1 < total
+            ? active.paginator.firstVisibleLocator(settledPage + 1).offset
+            : active.sectionDoc.unit.end;
+        readAloud.notifyManualPageTurn(startLoc, endOffset);
+      }
+    },
+    [bookId, schedulePositionSave, readAloud],
   );
 
   const turnPage = useCallback(
-    (delta: -1 | 1, manual = true): void => {
+    (delta: -1 | 1, manual = true, velocityPxPerMs?: number): void => {
       const sess = sessionRef.current;
       const active = frameManagerRef.current?.getActive();
       if (!sess || !active) return;
@@ -326,16 +454,51 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         const curPage = active.paginator.getCurrentPage();
         const total = active.paginator.getPageCount();
 
-        if (delta > 0) {
-          if (curPage + 1 < total) {
-            const next = active.paginator.goToPage(curPage + 1, { animate: manual, isEink });
-            const { startLoc, endOffset } = computePageRange(active, next);
+        const commitIntraPage = (targetPage: number): void => {
+          frameManagerRef.current?.resetEdgeTransforms();
+          const cachedLoc = active.paginator.peekCachedFirstVisibleLocator(targetPage);
+          if (cachedLoc) {
+            readingAnchorRef.current = cachedLoc;
+            pendingAnchorRef.current = null;
+          } else {
+            pendingAnchorRef.current = { unit: active, page: targetPage };
+          }
+          setPageIndex(targetPage);
+
+          const onSettled = (): void => {
+            if (frameManagerRef.current?.getActive() !== active) return;
+            if (active.paginator.getCurrentPage() !== targetPage) return;
+            const startLoc = active.paginator.firstVisibleLocator(targetPage);
+            const hadPending = pendingAnchorRef.current !== null;
             readingAnchorRef.current = startLoc;
-            setPageIndex(next);
+            pendingAnchorRef.current = null;
+            if (hadPending && (useRouteStore.getState().chromeOpen || liveSettingsRef.current.captionMode === 'percent')) {
+              setAnchorVersion((v) => v + 1);
+            }
             schedulePositionSave(sess, active, startLoc);
             if (manual) {
-              readAloud.notifyManualPageTurn(startLoc, endOffset);
+              const ra = useReadAloudStore.getState();
+              if (ra.active && ra.bookId === bookId) {
+                const endOffset =
+                  targetPage + 1 < total
+                    ? active.paginator.firstVisibleLocator(targetPage + 1).offset
+                    : active.sectionDoc.unit.end;
+                readAloud.notifyManualPageTurn(startLoc, endOffset);
+              }
             }
+          };
+
+          active.paginator.goToPage(targetPage, {
+            animate: manual,
+            isEink,
+            ...(velocityPxPerMs !== undefined ? { velocityPxPerMs } : {}),
+            onSettled,
+          });
+        };
+
+        if (delta > 0) {
+          if (curPage + 1 < total) {
+            commitIntraPage(curPage + 1);
             return;
           }
 
@@ -365,14 +528,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             return;
           }
           if (curPage > 0) {
-            const prev = active.paginator.goToPage(curPage - 1, { animate: manual, isEink });
-            const { startLoc, endOffset } = computePageRange(active, prev);
-            readingAnchorRef.current = startLoc;
-            setPageIndex(prev);
-            schedulePositionSave(sess, active, startLoc);
-            if (manual) {
-              readAloud.notifyManualPageTurn(startLoc, endOffset);
-            }
+            commitIntraPage(curPage - 1);
             return;
           }
 
@@ -404,9 +560,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       });
     },
     [
-      chromeOpen,
       isEink,
       settings.fullRefreshEvery,
+      settings.captionMode,
       refreshController,
       schedulePositionSave,
       readAloud,
@@ -420,8 +576,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   );
 
   const gestureHandlersRef = useRef({
-    onPrev: () => {},
-    onNext: () => {},
+    onPrev: (_vel?: number) => {},
+    onNext: (_vel?: number) => {},
+    onNativePageSettled: (_page: number) => {},
     onToggleChrome: () => {},
     onInternalLink: (_dest: string) => {},
     onExternalLink: (_url: string) => {},
@@ -429,8 +586,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   });
 
   gestureHandlersRef.current = {
-    onPrev: () => turnPage(-1, true),
-    onNext: () => turnPage(1, true),
+    onPrev: (vel?: number) => turnPage(-1, true, vel),
+    onNext: (vel?: number) => turnPage(1, true, vel),
+    onNativePageSettled: (p: number) => handleNativePageSettled(p),
     onToggleChrome: () => {
       const route = useRouteStore.getState();
       if (route.activeSheet !== null) {
@@ -460,7 +618,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         void host.files.openExternal(resolved.external);
         return;
       }
-      setBackJump({ locator: readingAnchorRef.current, label: `p. ${pageIndex + 1}` });
+      setBackJump({ locator: flushPendingAnchor(), label: `p. ${pageIndex + 1}` });
       void refreshController.runTurn({
         isEink,
         cadence: settings.fullRefreshEvery,
@@ -484,6 +642,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         route.activeSheet === null
       ) {
         readingAnchorRef.current = loc;
+        pendingAnchorRef.current = null;
         return readAloud.seekToLocator(loc);
       }
       return false;
@@ -495,8 +654,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     if (!stage) return;
 
     const mgr = new SectionFrameManager(stage, {
-      onPrevPage: () => gestureHandlersRef.current.onPrev(),
-      onNextPage: () => gestureHandlersRef.current.onNext(),
+      onPrevPage: (vel) => gestureHandlersRef.current.onPrev(vel),
+      onNextPage: (vel) => gestureHandlersRef.current.onNext(vel),
+      onNativePageSettled: (p) => gestureHandlersRef.current.onNativePageSettled(p),
       onToggleChrome: () => gestureHandlersRef.current.onToggleChrome(),
       onInternalLink: (tDest) => gestureHandlersRef.current.onInternalLink(tDest),
       onExternalLink: (url) => gestureHandlersRef.current.onExternalLink(url),
@@ -557,6 +717,11 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      if (prerenderTimerRef.current) {
+        clearTimeout(prerenderTimerRef.current);
+        prerenderTimerRef.current = null;
+      }
+      pendingAnchorRef.current = null;
       mgr.disposeAll();
       frameManagerRef.current = null;
       sessionRef.current?.close();
@@ -578,7 +743,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const curSess = sessionRef.current;
       if (!curUnit || !curSess || !stageRef.current) return;
 
-      const anchor = readingAnchorRef.current;
+      const anchor = flushPendingAnchor();
       const unitRange = curUnit.sectionDoc.unit;
       if (
         anchor.section === curUnit.sectionDoc.index &&
@@ -595,19 +760,27 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const w = stageRef.current.clientWidth || window.innerWidth || 393;
       const h = stageRef.current.clientHeight || window.innerHeight || 852;
       const { safeTop, safeBottom } = readSafeInsets(stageRef.current);
-      const geom = computePaginationGeometry({
-        frameWidth: w,
-        frameHeight: h,
-        fontScale: settings.fontScale,
-        margins: settings.margins,
-        safeTop,
-        safeBottom,
-        isEink,
-        ...(curUnit.sectionDoc.isCoverLike !== undefined
-          ? { isCoverLike: curUnit.sectionDoc.isCoverLike }
-          : {}),
-      });
-      curUnit.updateStylesAndLayout(settings, isEink, geom);
+      const geom =
+        frameManagerRef.current?.updateActiveStylesAndLayout({
+          settings,
+          isEink,
+          frameWidth: w,
+          frameHeight: h,
+          safeTop,
+          safeBottom,
+        }) ??
+        computePaginationGeometry({
+          frameWidth: w,
+          frameHeight: h,
+          fontScale: settings.fontScale,
+          margins: settings.margins,
+          safeTop,
+          safeBottom,
+          isEink,
+          ...(curUnit.sectionDoc.isCoverLike !== undefined
+            ? { isCoverLike: curUnit.sectionDoc.isCoverLike }
+            : {}),
+        });
       frameManagerRef.current?.updateNeighborsStylesAndLayout({
         settings,
         isEink,
@@ -620,6 +793,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       curUnit.paginator.goToPage(newPage, { animate: false, isEink });
       setPageIndex(newPage);
       setPageCount(curUnit.paginator.getPageCount());
+      setLayoutVersion((v) => v + 1);
       setRightMarginPx(geom.G / 2);
     };
 
@@ -674,6 +848,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         const active = frameManagerRef.current?.getActive();
         const sess = sessionRef.current;
         if (!active || !sess) return;
+        pendingAnchorRef.current = null;
         void refreshController.runTurn({
           isEink,
           cadence: settings.fullRefreshEvery,
@@ -681,6 +856,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             const p = active.paginator.goToPage(targetPage, { animate: true, isEink });
             const loc = active.paginator.firstVisibleLocator(p);
             readingAnchorRef.current = loc;
+            pendingAnchorRef.current = null;
             setPageIndex(p);
             schedulePositionSave(sess, active, loc);
           },
@@ -690,6 +866,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         const sess = sessionRef.current;
         if (!sess) return;
         readingAnchorRef.current = loc;
+        pendingAnchorRef.current = null;
         void refreshController.runTurn({
           isEink,
           cadence: settings.fullRefreshEvery,
@@ -756,16 +933,25 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     raWord,
     sectionIndex,
     unitIndex,
-    pageIndex,
+    layoutVersion,
     settings,
     isEink,
     searchHighlight,
   ]);
 
   const activeUnit = frameManagerRef.current?.getActive() ?? null;
-  const currentFirstLoc: Locator = activeUnit
-    ? activeUnit.paginator.firstVisibleLocator(pageIndex)
-    : readingAnchorRef.current;
+  const currentFirstLoc: Locator = useMemo(() => {
+    if (!activeUnit) return readingAnchorRef.current;
+    const cached = activeUnit.paginator.peekCachedFirstVisibleLocator(pageIndex);
+    if (cached) return cached;
+    if (pendingAnchorRef.current === null) {
+      return activeUnit.paginator.firstVisibleLocator(pageIndex);
+    }
+    const u = activeUnit.sectionDoc.unit;
+    const estOff =
+      u.start + Math.floor(((u.end - u.start) * pageIndex) / Math.max(1, pageCount));
+    return { section: activeUnit.sectionDoc.index, offset: estOff };
+  }, [activeUnit, pageIndex, pageCount, layoutVersion, anchorVersion, chromeOpen]);
 
   const currentFraction = session
     ? fractionForSessionLocator(
@@ -780,10 +966,20 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     session?.toc.find((item) => item.locator.section === sectionIndex)?.title ??
     '';
 
-  const currentBookmark = bookmarks.find((bm) => {
-    if (bm.section !== sectionIndex || !activeUnit) return false;
-    return activeUnit.paginator.pageOf(bm.offset) === pageIndex;
-  });
+  const bookmarkByPage = useMemo(() => {
+    const map = new Map<number, Bookmark>();
+    if (!activeUnit) return map;
+    for (const bm of bookmarks) {
+      if (bm.section !== sectionIndex) continue;
+      const p = activeUnit.paginator.pageOf(bm.offset);
+      if (!map.has(p)) {
+        map.set(p, bm);
+      }
+    }
+    return map;
+  }, [bookmarks, sectionIndex, activeUnit, layoutVersion]);
+
+  const currentBookmark = bookmarkByPage.get(pageIndex);
 
   const handleToggleBookmark = useCallback(() => {
     if (!session || !activeUnit) return;
@@ -792,16 +988,21 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         setBookmarks(await host.state.listBookmarks(bookId));
       });
     } else {
-      const localOff = Math.max(0, currentFirstLoc.offset - activeUnit.sectionDoc.unit.start);
+      const exactLoc = activeUnit.paginator.firstVisibleLocator(pageIndex);
+      const localOff = Math.max(0, exactLoc.offset - activeUnit.sectionDoc.unit.start);
       const label =
         activeUnit.sectionDoc.text.text.slice(localOff, localOff + 60).trim() ||
         currentChapterTitle ||
         session.meta.title;
       void host.state
         .addBookmark(bookId, {
-          section: currentFirstLoc.section,
-          offset: currentFirstLoc.offset,
-          fraction: currentFraction,
+          section: exactLoc.section,
+          offset: exactLoc.offset,
+          fraction: fractionForSessionLocator(
+            session,
+            exactLoc,
+            fullSectionLengthFromDoc(activeUnit.sectionDoc),
+          ),
           label,
         })
         .then(async () => {
@@ -814,9 +1015,8 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     currentBookmark,
     host,
     bookId,
-    currentFirstLoc,
+    pageIndex,
     currentChapterTitle,
-    currentFraction,
   ]);
 
   const handleStartReadAloud = useCallback(
@@ -979,7 +1179,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         onStartReadAloud={() => handleStartReadAloud()}
         onScrubFraction={(targetFrac) => {
           if (!session) return;
-          setBackJump({ locator: readingAnchorRef.current, label: `${Math.round(currentFraction * 100)}%` });
+          setBackJump({ locator: flushPendingAnchor(), label: `${Math.round(currentFraction * 100)}%` });
           void refreshController.runTurn({
             isEink,
             cadence: settings.fullRefreshEvery,
@@ -1050,7 +1250,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         onSelectLocator={(loc, matchLen) => {
           if (!session) return;
           const coveredHalf = measureOpenSheetCoveredHalf();
-          setBackJump({ locator: readingAnchorRef.current, label: `p. ${pageIndex + 1}` });
+          setBackJump({ locator: flushPendingAnchor(), label: `p. ${pageIndex + 1}` });
           if (matchLen && matchLen > 0) {
             setSearchHighlight({
               section: loc.section,

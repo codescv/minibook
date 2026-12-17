@@ -123,22 +123,29 @@ export class Paginator {
   private readonly sectionDoc: SectionDoc;
   private geom: PaginationGeometry;
   private dir: ReadingDirection;
+  private isEink: boolean;
   private columnCount = 1;
   private screenCount = 1;
   private currentPage = 0;
   private tweenRaf: number | null = null;
+  private layoutVersion = 0;
+  private snapTrackKey = '';
+  private readonly firstLocatorCache = new Map<number, Locator>();
+  private readonly pageOfCache = new Map<number, number>();
 
   constructor(options: {
     readonly frameDoc: Document;
     readonly textMap: TextMap;
     readonly sectionDoc: SectionDoc;
     readonly geometry: PaginationGeometry;
+    readonly isEink?: boolean;
   }) {
     this.frameDoc = options.frameDoc;
     this.textMap = options.textMap;
     this.sectionDoc = options.sectionDoc;
     this.geom = options.geometry;
     this.dir = options.sectionDoc.dir;
+    this.isEink = Boolean(options.isEink);
     this.ensureSentinel();
     this.scaleOversizedBlocks();
     this.measure();
@@ -146,6 +153,10 @@ export class Paginator {
 
   getGeometry(): PaginationGeometry {
     return this.geom;
+  }
+
+  getLayoutVersion(): number {
+    return this.layoutVersion;
   }
 
   getPageCount(): number {
@@ -160,15 +171,43 @@ export class Paginator {
     return this.currentPage;
   }
 
-  updateGeometry(next: PaginationGeometry): void {
-    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.tweenRaf);
-      this.tweenRaf = null;
+  isTweening(): boolean {
+    return this.tweenRaf !== null;
+  }
+
+  pauseSnap(): void {
+    if (!this.isEink) {
+      this.frameDoc.documentElement.setAttribute('data-mb-snap-paused', '1');
+    }
+  }
+
+  resumeSnap(): void {
+    this.frameDoc.documentElement.removeAttribute('data-mb-snap-paused');
+  }
+
+  updateGeometry(next: PaginationGeometry, isEink?: boolean): void {
+    this.cancelTween();
+    if (isEink !== undefined) {
+      this.isEink = isEink;
     }
     this.geom = next;
     this.ensureSentinel();
     this.scaleOversizedBlocks();
     this.measure();
+  }
+
+  private cancelTween(): void {
+    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.tweenRaf);
+      this.tweenRaf = null;
+    }
+    this.resumeSnap();
+  }
+
+  private invalidateCaches(): void {
+    this.layoutVersion += 1;
+    this.firstLocatorCache.clear();
+    this.pageOfCache.clear();
   }
 
   private ensureSentinel(): HTMLElement {
@@ -189,23 +228,75 @@ export class Paginator {
   /**
    * Ensures `html.scrollWidth >= S * Vw` even when trailing end padding (`G/2`) or an empty
    * trailing spread column (`n = 2`, odd `K`) would otherwise cause `scrollLeft` to clamp short
-   * of `(S - 1) * Vw` on the last page of a render unit.
+   * of `(S - 1) * Vw` on the last page of a render unit. In normal mode (`!isEink`), also
+   * maintains invisible per-page CSS Scroll Snap targets (`#mb-snap-track`) so native 120Hz
+   * compositor scrolling (`UIScrollView` / Blink `cc`) snaps cleanly to every page boundary.
    */
   private syncScrollExtentSpacer(screenCount: number): void {
+    const html = this.frameDoc.documentElement;
+    const negRtl = this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc);
     let spacer = this.frameDoc.getElementById('mb-scroll-spacer');
     if (!spacer) {
       spacer = this.frameDoc.createElement('div');
       spacer.id = 'mb-scroll-spacer';
       spacer.setAttribute('data-mb-skip', '');
       spacer.setAttribute('aria-hidden', 'true');
-      this.frameDoc.documentElement.appendChild(spacer);
+      html.appendChild(spacer);
     }
     const totalPx = Math.max(1, screenCount * this.geom.Vw);
-    if (this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc)) {
+    if (negRtl) {
       spacer.style.cssText = `position:absolute;top:0;right:${totalPx - 1}px;width:1px;height:1px;pointer-events:none;`;
     } else {
       spacer.style.cssText = `position:absolute;top:0;left:${totalPx - 1}px;width:1px;height:1px;pointer-events:none;`;
     }
+
+    if (this.isEink) {
+      html.removeAttribute('data-mb-single-page');
+      html.removeAttribute('data-mb-snap-paused');
+      html.removeAttribute('data-mb-selection-lock');
+      const existingTrack = this.frameDoc.getElementById('mb-snap-track');
+      if (existingTrack) existingTrack.remove();
+      this.snapTrackKey = '';
+      return;
+    }
+
+    if (screenCount <= 1) {
+      html.setAttribute('data-mb-single-page', '1');
+    } else {
+      html.removeAttribute('data-mb-single-page');
+    }
+
+    const nextKey = `${screenCount}:${this.geom.Vw}:${negRtl ? 'r' : 'l'}`;
+    if (nextKey === this.snapTrackKey) {
+      return;
+    }
+    this.snapTrackKey = nextKey;
+
+    let track = this.frameDoc.getElementById('mb-snap-track');
+    if (screenCount <= 1) {
+      if (track) track.replaceChildren();
+      return;
+    }
+    const edgeProp = negRtl ? 'right' : 'left';
+    if (!track) {
+      track = this.frameDoc.createElement('div');
+      track.id = 'mb-snap-track';
+      track.setAttribute('data-mb-skip', '');
+      track.setAttribute('aria-hidden', 'true');
+      html.appendChild(track);
+    }
+    // Align the track origin with `html`'s inline-start edge (`right: 0` for negative RTL so
+    // `stop[0]` covers `[0, Vw]` instead of `[-Vw, 0]`).
+    track.style.cssText = `position:absolute;top:0;${edgeProp}:0;width:0;height:0;overflow:visible;pointer-events:none;`;
+
+    const frag = this.frameDoc.createDocumentFragment();
+    const Vw = this.geom.Vw;
+    for (let s = 0; s < screenCount; s++) {
+      const stop = this.frameDoc.createElement('div');
+      stop.style.cssText = `position:absolute;top:0;${edgeProp}:${s * Vw}px;width:${Vw}px;height:1px;scroll-snap-align:start;scroll-snap-stop:always;pointer-events:none;`;
+      frag.appendChild(stop);
+    }
+    track.replaceChildren(frag);
   }
 
   private scaleOversizedBlocks(): void {
@@ -228,6 +319,7 @@ export class Paginator {
    * (`ARCHITECTURE.md` §6.3 — never relies on `scrollWidth` padding ambiguities).
    */
   measure(): { columnCount: number; pageCount: number } {
+    this.invalidateCaches();
     if (this.sectionDoc.isCoverLike) {
       this.columnCount = 1;
       this.screenCount = 1;
@@ -250,7 +342,7 @@ export class Paginator {
 
     let K: number;
     if (this.dir === 'rtl') {
-      const scrollMag = Math.abs(html.scrollLeft);
+      const scrollMag = usesNegativeRtlScroll(this.frameDoc) ? -html.scrollLeft : html.scrollLeft;
       const distFromRight = Vw - rect.right + scrollMag;
       K = Math.max(1, Math.floor((distFromRight - G / 2 + 1) / P) + 1);
     } else {
@@ -268,12 +360,45 @@ export class Paginator {
     return { columnCount: K, pageCount: S };
   }
 
-  private targetScrollLeftForPage(page: number): number {
+  targetScrollLeftForPage(page: number): number {
     const s = Math.max(0, Math.min(this.screenCount - 1, page));
     if (this.dir === 'rtl') {
       return usesNegativeRtlScroll(this.frameDoc) ? -s * this.geom.Vw : s * this.geom.Vw;
     }
     return s * this.geom.Vw;
+  }
+
+  /**
+   * Synchronizes `currentPage` from native compositor scroll (`scrollend` / settle)
+   * without writing `scrollLeft` or interrupting GPU scroll physics.
+   */
+  syncPageFromScroll(): { readonly page: number; readonly changed: boolean } {
+    const html = this.frameDoc.documentElement;
+    const Vw = Math.max(1, this.geom.Vw);
+    const negRtl = this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc);
+    const signed = negRtl ? -html.scrollLeft : html.scrollLeft;
+    const page = Math.max(0, Math.min(this.screenCount - 1, Math.round(signed / Vw)));
+    const changed = page !== this.currentPage;
+    this.currentPage = page;
+    return { page, changed };
+  }
+
+  /**
+   * Returns logical overscroll past chapter boundaries (`> 0` past last page toward next unit,
+   * `< 0` before page 0 toward prev unit, `0` while inside `[0, (S - 1) * Vw]`).
+   * Non-zero during iOS/macOS `WKChildScrollView` rubber-banding at chapter edges.
+   */
+  getBoundaryOverscroll(): number {
+    const sl = this.frameDoc.documentElement.scrollLeft;
+    const maxMag = Math.max(0, (this.screenCount - 1) * this.geom.Vw);
+    if (this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc)) {
+      if (sl < -maxMag) return -maxMag - sl;
+      if (sl > 0) return -sl;
+      return 0;
+    }
+    if (sl > maxMag) return sl - maxMag;
+    if (sl < 0) return sl;
+    return 0;
   }
 
   /**
@@ -286,33 +411,37 @@ export class Paginator {
       cancelAnimationFrame(this.tweenRaf);
       this.tweenRaf = null;
     }
+    this.pauseSnap();
     const html = this.frameDoc.documentElement;
     const maxMag = Math.max(0, (this.screenCount - 1) * this.geom.Vw);
     const base = this.targetScrollLeftForPage(this.currentPage);
 
     if (this.dir === 'rtl') {
       if (usesNegativeRtlScroll(this.frameDoc)) {
-        const next = Math.max(-maxMag, Math.min(0, Math.round(base - dx)));
+        const next = Math.max(-maxMag, Math.min(0, base - dx));
         html.scrollLeft = next;
       } else {
-        const next = Math.max(0, Math.min(maxMag, Math.round(base + dx)));
+        const next = Math.max(0, Math.min(maxMag, base + dx));
         html.scrollLeft = next;
       }
       return;
     }
 
-    const next = Math.max(0, Math.min(maxMag, Math.round(base - dx)));
+    const next = Math.max(0, Math.min(maxMag, base - dx));
     html.scrollLeft = next;
   }
 
   goToPage(
     page: number,
-    options?: { readonly animate?: boolean; readonly isEink?: boolean; readonly durationMs?: number },
+    options?: {
+      readonly animate?: boolean;
+      readonly isEink?: boolean;
+      readonly durationMs?: number;
+      readonly velocityPxPerMs?: number;
+      readonly onSettled?: () => void;
+    },
   ): number {
-    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.tweenRaf);
-      this.tweenRaf = null;
-    }
+    this.cancelTween();
 
     const targetPage = Math.max(0, Math.min(this.screenCount - 1, page));
     this.currentPage = targetPage;
@@ -326,19 +455,40 @@ export class Paginator {
 
     const shouldAnimate =
       Boolean(options?.animate) &&
+      !this.isEink &&
       !options?.isEink &&
       !reducedMotion &&
       typeof requestAnimationFrame === 'function' &&
       Math.abs(html.scrollLeft - targetScroll) > 1;
 
     if (!shouldAnimate) {
+      this.resumeSnap();
       html.scrollLeft = targetScroll;
+      options?.onSettled?.();
       return targetPage;
     }
 
     const startScroll = html.scrollLeft;
     const delta = targetScroll - startScroll;
-    const durationMs = options?.durationMs ?? 250;
+    const dist = Math.abs(delta);
+    const rawVel = options?.velocityPxPerMs ?? 0;
+    const posRtl = this.dir === 'rtl' && !usesNegativeRtlScroll(this.frameDoc);
+    const scrollVel = posRtl ? rawVel : -rawVel;
+    const vToward = Math.max(0, scrollVel * Math.sign(delta));
+
+    const durationMs =
+      options?.durationMs ??
+      (vToward > 0.05
+        ? Math.max(90, Math.min(210, Math.round(dist / Math.max(0.85, vToward * 0.55 + 0.85))))
+        : Math.max(100, Math.min(185, Math.round(95 + (dist / Math.max(1, this.geom.Vw)) * 85))));
+
+    // Velocity-matched monotone cubic Hermite (`m0 in [1.2, 3.0]` guarantees `h'(t) >= 0`, zero overshoot)
+    const m0 =
+      vToward > 0.05
+        ? Math.max(1.2, Math.min(3.0, (vToward * durationMs) / Math.max(1, dist)))
+        : 2.65;
+
+    this.pauseSnap();
     const t0 = performance.now();
 
     const tick = (now: number): void => {
@@ -346,11 +496,13 @@ export class Paginator {
       if (elapsed >= durationMs) {
         html.scrollLeft = targetScroll;
         this.tweenRaf = null;
+        this.resumeSnap();
+        options?.onSettled?.();
         return;
       }
-      const p = elapsed / durationMs;
-      const eased = 1 - Math.pow(1 - p, 3);
-      html.scrollLeft = Math.round(startScroll + delta * eased);
+      const p = Math.max(0, Math.min(1, elapsed / durationMs));
+      const eased = ((m0 - 2) * p + (3 - 2 * m0)) * p * p + m0 * p;
+      html.scrollLeft = startScroll + delta * eased;
       this.tweenRaf = requestAnimationFrame(tick);
     };
 
@@ -409,6 +561,9 @@ export class Paginator {
       0,
       Math.min(this.textMap.length - 1, sectionOffset - this.sectionDoc.unit.start),
     );
+    const cached = this.pageOfCache.get(local);
+    if (cached !== undefined) return cached;
+
     const rect = this.rectAt(local);
     if (!rect) return 0;
 
@@ -417,7 +572,7 @@ export class Paginator {
 
     let column: number;
     if (this.dir === 'rtl') {
-      const scrollMag = Math.abs(html.scrollLeft);
+      const scrollMag = usesNegativeRtlScroll(this.frameDoc) ? -html.scrollLeft : html.scrollLeft;
       const distFromRight = Vw - rect.right + scrollMag;
       column = Math.floor((distFromRight - G / 2 + 0.5) / P);
     } else {
@@ -425,8 +580,11 @@ export class Paginator {
       column = Math.floor((docLeft - G / 2 + 0.5) / P);
     }
 
-    const page = Math.floor(Math.max(0, column) / n);
-    return Math.max(0, Math.min(this.screenCount - 1, page));
+    const page = Math.max(0, Math.min(this.screenCount - 1, Math.floor(Math.max(0, column) / n)));
+    if (this.pageOfCache.size < 2048) {
+      this.pageOfCache.set(local, page);
+    }
+    return page;
   }
 
   private pointHitsLocalOffset(x: number, y: number, localOffset: number): boolean {
@@ -506,30 +664,78 @@ export class Paginator {
     };
   }
 
+  peekCachedFirstVisibleLocator(page = this.currentPage): Locator | null {
+    const clampedPage = Math.max(0, Math.min(this.screenCount - 1, page));
+    if (clampedPage <= 0 || this.textMap.length === 0) {
+      return { section: this.sectionDoc.index, offset: this.sectionDoc.unit.start };
+    }
+    return this.firstLocatorCache.get(clampedPage) ?? null;
+  }
+
   firstVisibleLocator(page = this.currentPage): Locator {
-    if (this.textMap.length === 0) {
+    const clampedPage = Math.max(0, Math.min(this.screenCount - 1, page));
+    if (clampedPage <= 0 || this.textMap.length === 0) {
       return { section: this.sectionDoc.index, offset: this.sectionDoc.unit.start };
     }
 
-    // Binary search over TextMap for the smallest local offset whose `pageOf` >= `page`
+    const cached = this.firstLocatorCache.get(clampedPage);
+    if (cached) return cached;
+
+    const unitStart = this.sectionDoc.unit.start;
     let lo = 0;
     let hi = this.textMap.length - 1;
-    let ans = 0;
+
+    // Narrow search range using cached neighbor pages
+    const prevCached = this.firstLocatorCache.get(clampedPage - 1);
+    if (prevCached) {
+      lo = Math.max(lo, prevCached.offset - unitStart);
+    }
+    const nextCached = this.firstLocatorCache.get(clampedPage + 1);
+    if (nextCached) {
+      hi = Math.min(hi, Math.max(lo, nextCached.offset - unitStart));
+    }
+
+    // If `clampedPage` is currently visible, use O(1) top-of-column caret probe to shrink `hi`
+    const html = this.frameDoc.documentElement;
+    if (Math.abs(html.scrollLeft - this.targetScrollLeftForPage(clampedPage)) <= 2) {
+      const probeX =
+        this.dir === 'rtl' ? this.geom.Vw - this.geom.G / 2 - 8 : this.geom.G / 2 + 8;
+      const probeY = this.geom.pt + Math.round(this.geom.fontSizePx * 0.85);
+      const hit = this.locatorAtPoint(probeX, probeY);
+      if (hit) {
+        const hitLocal = hit.offset - unitStart;
+        if (hitLocal >= lo && hitLocal <= hi && this.pageOf(hit.offset) >= clampedPage) {
+          hi = hitLocal;
+        }
+      }
+    }
+
+    // Binary search over TextMap for the smallest local offset whose `pageOf` >= `clampedPage`.
+    // Track `found` so trailing image/blank pages clamp to `textMap.length - 1` instead of poisoning
+    // `firstLocatorCache` with `0` and collapsing `hi` for earlier pages.
+    let ans = lo;
+    let found = false;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
-      const p = this.pageOf(this.sectionDoc.unit.start + mid);
-      if (p >= page) {
+      const p = this.pageOf(unitStart + mid);
+      if (p >= clampedPage) {
         ans = mid;
+        found = true;
         hi = mid - 1;
       } else {
         lo = mid + 1;
       }
     }
+    if (!found) {
+      ans = this.textMap.length - 1;
+    }
 
-    return {
+    const result: Locator = {
       section: this.sectionDoc.index,
-      offset: this.sectionDoc.unit.start + ans,
+      offset: unitStart + ans,
     };
+    this.firstLocatorCache.set(clampedPage, result);
+    return result;
   }
 
   /**
@@ -556,9 +762,8 @@ export class Paginator {
   }
 
   destroy(): void {
-    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.tweenRaf);
-      this.tweenRaf = null;
-    }
+    this.cancelTween();
+    this.firstLocatorCache.clear();
+    this.pageOfCache.clear();
   }
 }

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   AutoPageTurn,
+  buildFrameUserStylesheet,
   buildSingleFileFiveChapterFixture,
   computePaginationGeometry,
   createMockPlatformHost,
   Highlighter,
   mergeLineRects,
+  Paginator,
   TextMap,
 } from '../index';
 import {
@@ -286,5 +288,270 @@ describe('[P1-F1] Char-Based Section Fraction & Go-to-% Share Resolution', () =>
     expect(Math.round(fractionForSessionLocator(session, at99) * 100)).toBe(99);
 
     session.close();
+  });
+});
+
+describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No-Op Guards', () => {
+  it('emits scroll-snap stylesheet rules in normal mode and strict overflow:hidden in E-Ink mode', () => {
+    const geom = computePaginationGeometry({
+      frameWidth: 393,
+      frameHeight: 852,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 59,
+      safeBottom: 34,
+      isEink: false,
+    });
+    const normalCss = buildFrameUserStylesheet({
+      settings: DEFAULT_APP_SETTINGS,
+      isEink: false,
+      geom,
+      bookLang: 'zh-Hans',
+    });
+    expect(normalCss).toContain('overflow-x: auto !important;');
+    expect(normalCss).toContain('scroll-snap-type: x mandatory;');
+    expect(normalCss).toContain('touch-action: pan-x;');
+    expect(normalCss).toContain('html[data-mb-snap-paused="1"]');
+    expect(normalCss).toContain('html[data-mb-single-page="1"]');
+
+    const einkCss = buildFrameUserStylesheet({
+      settings: DEFAULT_APP_SETTINGS,
+      isEink: true,
+      geom,
+      bookLang: 'zh-Hans',
+    });
+    expect(einkCss).toContain('overflow: hidden !important;');
+    expect(einkCss).toContain('touch-action: none;');
+    expect(einkCss).not.toContain('scroll-snap-type: x mandatory;');
+  });
+
+  it('builds per-page snap stops in normal mode, caches firstVisibleLocator, and tracks boundary overscroll', () => {
+    const doc = document.implementation.createHTMLDocument('snap-test');
+    const text = 'A'.repeat(200) + 'B'.repeat(200) + 'C'.repeat(200);
+    doc.body.innerHTML = `<p>${text}</p>`;
+    const tm = new TextMap(doc.body, text);
+    const sectionDoc = {
+      index: 0,
+      unit: { start: 0, end: text.length },
+      xhtml: `<p>${text}</p>`,
+      css: '',
+      lang: 'en',
+      dir: 'ltr' as const,
+      text: { text, blocks: [{ start: 0, end: text.length, kind: 'p' as const, lang: 'en' }] },
+      resources: [],
+    };
+    const geom = computePaginationGeometry({
+      frameWidth: 393,
+      frameHeight: 852,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 0,
+      safeBottom: 0,
+      isEink: false,
+    });
+
+    // Stub sentinel + char rects so chapter spans 3 pages (0, 1, 2)
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const rangeProto = Object.getPrototypeOf(doc.createRange()) as Range;
+    const origRangeRects = rangeProto.getClientRects;
+    let rangeRectCalls = 0;
+
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.id === 'mb-end') {
+        const x = geom.G / 2 + 2 * geom.P + 40 - doc.documentElement.scrollLeft;
+        return {
+          left: x,
+          right: x,
+          top: 100,
+          bottom: 101,
+          width: 0,
+          height: 1,
+          x,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origGetRect.call(this);
+    };
+
+    rangeProto.getClientRects = function () {
+      rangeRectCalls += 1;
+      const off = this.startOffset;
+      const page = off < 200 ? 0 : off < 400 ? 1 : 2;
+      const x = geom.G / 2 + page * geom.P + 10 - doc.documentElement.scrollLeft;
+      return ([
+        {
+          left: x,
+          right: x + 10,
+          top: 100,
+          bottom: 120,
+          width: 10,
+          height: 20,
+          x,
+          y: 100,
+          toJSON: () => ({}),
+        },
+      ] as unknown) as DOMRectList;
+    };
+
+    try {
+      const pag = new Paginator({
+        frameDoc: doc,
+        textMap: tm,
+        sectionDoc,
+        geometry: geom,
+        isEink: false,
+      });
+
+      expect(pag.getPageCount()).toBe(3);
+      const track = doc.getElementById('mb-snap-track');
+      expect(track).not.toBeNull();
+      expect(track!.children).toHaveLength(3);
+      expect(doc.documentElement.hasAttribute('data-mb-single-page')).toBe(false);
+
+      // Page 0 is O(1) without touching DOM rects
+      rangeRectCalls = 0;
+      expect(pag.firstVisibleLocator(0)).toEqual({ section: 0, offset: 0 });
+      expect(rangeRectCalls).toBe(0);
+
+      // First call to page 1 resolves and caches; second call makes 0 DOM rect calls
+      const loc1 = pag.firstVisibleLocator(1);
+      expect(loc1).toEqual({ section: 0, offset: 200 });
+      expect(rangeRectCalls).toBeGreaterThan(0);
+      const afterFirst = rangeRectCalls;
+      expect(pag.peekCachedFirstVisibleLocator(1)).toEqual({ section: 0, offset: 200 });
+      expect(pag.firstVisibleLocator(1)).toEqual({ section: 0, offset: 200 });
+      expect(rangeRectCalls).toBe(afterFirst);
+
+      // Native scroll sync + boundary overscroll detection (including negative LTR overscroll clamping to page 0!)
+      doc.documentElement.scrollLeft = geom.Vw * 2;
+      expect(pag.syncPageFromScroll()).toEqual({ page: 2, changed: true });
+      expect(pag.getBoundaryOverscroll()).toBe(0);
+      doc.documentElement.scrollLeft = geom.Vw * 2 + 42;
+      expect(pag.getBoundaryOverscroll()).toBe(42);
+      doc.documentElement.scrollLeft = -210;
+      expect(pag.getBoundaryOverscroll()).toBe(-210);
+      expect(pag.syncPageFromScroll()).toEqual({ page: 0, changed: true });
+
+      // Switching to E-Ink removes snap track & clears caches
+      pag.updateGeometry(geom, true);
+      expect(doc.getElementById('mb-snap-track')).toBeNull();
+      expect(pag.peekCachedFirstVisibleLocator(1)).toBeNull();
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      rangeProto.getClientRects = origRangeRects;
+    }
+  });
+
+  it('aligns RTL snap track to right:0 and never poisons firstLocatorCache on trailing blank/image pages', () => {
+    const doc = document.implementation.createHTMLDocument('rtl-blank-test');
+    const text = 'A'.repeat(200) + 'B'.repeat(200);
+    doc.body.innerHTML = `<p>${text}</p>`;
+    const tm = new TextMap(doc.body, text);
+    const sectionDoc = {
+      index: 0,
+      unit: { start: 0, end: text.length },
+      xhtml: `<p>${text}</p>`,
+      css: '',
+      lang: 'ar',
+      dir: 'rtl' as const,
+      text: { text, blocks: [{ start: 0, end: text.length, kind: 'p' as const, lang: 'ar' }] },
+      resources: [],
+    };
+    const geom = computePaginationGeometry({
+      frameWidth: 393,
+      frameHeight: 852,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 0,
+      safeBottom: 0,
+      isEink: false,
+    });
+
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const rangeProto = Object.getPrototypeOf(doc.createRange()) as Range;
+    const origRangeRects = rangeProto.getClientRects;
+
+    // 3 pages total (sentinel on page 2), but all text lives on pages 0 and 1 (page 2 is image-only!)
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.id === 'mb-end') {
+        const right = geom.Vw - (geom.G / 2 + 2 * geom.P + 40);
+        return {
+          left: right,
+          right,
+          top: 100,
+          bottom: 101,
+          width: 0,
+          height: 1,
+          x: right,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origGetRect.call(this);
+    };
+
+    rangeProto.getClientRects = function () {
+      const off = this.startOffset;
+      const page = off < 200 ? 0 : 1;
+      const right = geom.Vw - (geom.G / 2 + page * geom.P + 10);
+      return ([
+        {
+          left: right - 10,
+          right,
+          top: 100,
+          bottom: 120,
+          width: 10,
+          height: 20,
+          x: right - 10,
+          y: 100,
+          toJSON: () => ({}),
+        },
+      ] as unknown) as DOMRectList;
+    };
+
+    try {
+      const pag = new Paginator({
+        frameDoc: doc,
+        textMap: tm,
+        sectionDoc,
+        geometry: geom,
+        isEink: false,
+      });
+
+      expect(pag.getPageCount()).toBe(3);
+      // Trailing image-only page (page 2) must clamp to end of text (399), NEVER poison cache with 0
+      expect(pag.firstVisibleLocator(2)).toEqual({ section: 0, offset: text.length - 1 });
+      // Earlier page 1 still resolves cleanly to 200!
+      expect(pag.firstVisibleLocator(1)).toEqual({ section: 0, offset: 200 });
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      rangeProto.getClientRects = origRangeRects;
+    }
+  });
+
+  it('skips DOM allocation on no-op Highlighter clears when Read Aloud and Search are inactive', () => {
+    const doc = document.implementation.createHTMLDocument('hl-noop');
+    doc.body.innerHTML = '<p>Quiet text.</p>';
+    const tm = new TextMap(doc.body, 'Quiet text.');
+    const sectionDoc = {
+      index: 0,
+      unit: { start: 0, end: 11 },
+      xhtml: '<p>Quiet text.</p>',
+      css: '',
+      lang: 'en',
+      dir: 'ltr' as const,
+      text: { text: 'Quiet text.', blocks: [{ start: 0, end: 11, kind: 'p' as const, lang: 'en' }] },
+      resources: [],
+    };
+    const hl = new Highlighter({
+      frameDoc: doc,
+      textMap: tm,
+      sectionDoc,
+      forceOverlayFallback: true,
+    });
+    hl.paintSpeech({ sentence: null, word: null, settings: DEFAULT_APP_SETTINGS, isEink: false });
+    hl.paintSearchHit(null, false);
+    expect(doc.querySelector('[data-testid="mb-highlight-overlay"]')).toBeNull();
   });
 });

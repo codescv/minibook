@@ -20,7 +20,7 @@ import { computeEffectiveVolumeKeyPaging } from '../theme/theme-manager';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.9';
+export const APP_VERSION = '0.2.11';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 

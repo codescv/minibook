@@ -48,6 +48,7 @@ function AppShell(): ReactElement {
   const [retainedBookId, setRetainedBookId] = useState<string | null>(activeBookId);
   const [readerMounted, setReaderMounted] = useState<boolean>(readerActive);
   const [readerEntered, setReaderEntered] = useState<boolean>(readerActive);
+  const [libraryCoveredSettled, setLibraryCoveredSettled] = useState<boolean>(readerActive);
   const [settingsMounted, setSettingsMounted] = useState<boolean>(settingsActive);
   const [settingsEntered, setSettingsEntered] = useState<boolean>(settingsActive);
 
@@ -56,6 +57,17 @@ function AppShell(): ReactElement {
       setRetainedBookId(activeBookId);
     }
   }, [activeBookId]);
+
+  useEffect(() => {
+    if (instant || !readerActive || !readerEntered) {
+      setLibraryCoveredSettled(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setLibraryCoveredSettled(true);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [instant, readerActive, readerEntered]);
 
   useEffect(() => {
     if (instant) {
@@ -241,6 +253,9 @@ function AppShell(): ReactElement {
             ref={libraryLayerRef}
             className="mb-screen-layer mb-screen-library"
             data-transition={libraryTransition}
+            data-hidden={
+              !instant && readerActive && readerEntered && libraryCoveredSettled ? 'true' : undefined
+            }
             aria-hidden={screen !== 'library' ? 'true' : undefined}
             style={screen !== 'library' ? { pointerEvents: 'none' } : undefined}
           >

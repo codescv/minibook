@@ -113,6 +113,8 @@ export class Highlighter {
   private overlayRoot: HTMLDivElement | null = null;
   private speechLayer: HTMLDivElement | null = null;
   private searchLayer: HTMLDivElement | null = null;
+  private speechPainted = false;
+  private searchPainted = false;
 
   constructor(options: {
     readonly frameDoc: Document;
@@ -185,16 +187,27 @@ export class Highlighter {
     readonly settings: AppSettings;
     readonly isEink: boolean;
   }): void {
+    if (!options.sentence && !this.speechPainted) {
+      return;
+    }
+
     const api = this.getHighlightApi();
-    const { speech } = this.ensureLayers();
-    speech.replaceChildren();
+    if (this.speechLayer?.isConnected) {
+      this.speechLayer.replaceChildren();
+    }
 
     if (api) {
       api.registry.delete('mb-sentence');
       api.registry.delete('mb-word');
     }
 
-    if (!options.sentence) return;
+    if (!options.sentence) {
+      this.speechPainted = false;
+      return;
+    }
+
+    const { speech } = this.ensureLayers();
+    this.speechPainted = true;
 
     const sentenceRange = this.sectionRangeToDomRange(options.sentence.start, options.sentence.end);
     if (!sentenceRange) return;
@@ -259,13 +272,23 @@ export class Highlighter {
     hit: { readonly start: number; readonly end: number } | null,
     isEink: boolean,
   ): void {
+    if (!hit && !this.searchPainted) {
+      return;
+    }
+
     const api = this.getHighlightApi();
-    const { search } = this.ensureLayers();
-    search.replaceChildren();
+    if (this.searchLayer?.isConnected) {
+      this.searchLayer.replaceChildren();
+    }
     if (api) {
       api.registry.delete('mb-search');
     }
-    if (!hit) return;
+    if (!hit) {
+      this.searchPainted = false;
+      return;
+    }
+    const { search } = this.ensureLayers();
+    this.searchPainted = true;
     const range = this.sectionRangeToDomRange(hit.start, hit.end);
     if (!range) return;
 
@@ -287,6 +310,7 @@ export class Highlighter {
   }
 
   clearAll(): void {
+    if (!this.speechPainted && !this.searchPainted) return;
     const api = this.getHighlightApi();
     if (api) {
       api.registry.delete('mb-sentence');
@@ -295,5 +319,7 @@ export class Highlighter {
     }
     this.speechLayer?.replaceChildren();
     this.searchLayer?.replaceChildren();
+    this.speechPainted = false;
+    this.searchPainted = false;
   }
 }
