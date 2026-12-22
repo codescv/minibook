@@ -116,6 +116,7 @@ export function buildFrameUserStylesheet(options: {
       align-items: center !important;
       justify-content: center !important;
       overflow: hidden !important;
+      touch-action: none !important;
     }
   `
     : `
@@ -125,6 +126,8 @@ export function buildFrameUserStylesheet(options: {
       width: ${geom.Vw - geom.G}px !important;
       height: ${geom.contentHeight}px !important;
       padding: ${geom.pt}px ${geom.G / 2}px ${geom.pb}px ${geom.G / 2}px !important;
+      overflow: visible !important;
+      touch-action: none !important;
       column-width: ${geom.Cw}px !important;
       column-gap: ${geom.G}px !important;
       column-fill: auto !important;
@@ -203,45 +206,6 @@ export function buildFrameUserStylesheet(options: {
     }
   `;
 
-  const htmlScrollRules = isEink
-    ? `
-      overflow: hidden !important;
-      touch-action: none;
-    `
-    : `
-      overflow-x: auto !important;
-      overflow-y: hidden !important;
-      scroll-snap-type: x mandatory;
-      overscroll-behavior-x: auto;
-      overscroll-behavior-y: none;
-      -webkit-overflow-scrolling: touch;
-      scrollbar-width: none;
-      touch-action: pan-x;
-    `;
-
-  const nativeScrollExtras = isEink
-    ? ''
-    : `
-    html::-webkit-scrollbar {
-      display: none;
-      width: 0;
-      height: 0;
-    }
-    html[data-mb-single-page="1"] {
-      overflow-x: hidden !important;
-      touch-action: none;
-      scroll-snap-type: none;
-    }
-    html[data-mb-selection-lock="1"] {
-      overflow-x: hidden !important;
-      touch-action: none !important;
-      scroll-snap-type: none !important;
-    }
-    html[data-mb-snap-paused="1"] {
-      scroll-snap-type: none !important;
-    }
-    `;
-
   return `
     ${literataFontCss}
     html {
@@ -249,7 +213,10 @@ export function buildFrameUserStylesheet(options: {
       height: ${geom.Vh}px !important;
       margin: 0 !important;
       padding: 0 !important;
-      ${htmlScrollRules}
+      overflow: hidden !important;
+      overscroll-behavior: none !important;
+      touch-action: none !important;
+      pointer-events: auto !important;
       -webkit-text-size-adjust: 100%;
       text-size-adjust: 100%;
       background-color: ${colors.bg} !important;
@@ -257,7 +224,14 @@ export function buildFrameUserStylesheet(options: {
       font-size: ${geom.fontSizePx}px !important;
       position: relative;
     }
-    ${nativeScrollExtras}
+    html, body, body * {
+      touch-action: none !important;
+      overscroll-behavior: none !important;
+      -webkit-overflow-scrolling: auto !important;
+    }
+    body {
+      pointer-events: auto !important;
+    }
     ${layoutBodyRules}
     ${paragraphRules}
     h1, h2, h3, h4, h5, h6 {
@@ -273,6 +247,11 @@ export function buildFrameUserStylesheet(options: {
     }
     figure, img, svg, video, blockquote {
       break-inside: avoid;
+    }
+    img, svg, a {
+      -webkit-user-drag: none;
+      user-drag: none;
+      -webkit-touch-callout: none;
     }
     img, svg, video {
       max-width: 100% !important;

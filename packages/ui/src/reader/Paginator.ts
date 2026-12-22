@@ -128,8 +128,9 @@ export class Paginator {
   private screenCount = 1;
   private currentPage = 0;
   private tweenRaf: number | null = null;
+  private tweenFinish: (() => void) | null = null;
+  private tweenAbort: (() => void) | null = null;
   private layoutVersion = 0;
-  private snapTrackKey = '';
   private readonly firstLocatorCache = new Map<number, Locator>();
   private readonly pageOfCache = new Map<number, number>();
 
@@ -171,22 +172,32 @@ export class Paginator {
     return this.currentPage;
   }
 
-  isTweening(): boolean {
-    return this.tweenRaf !== null;
+  isTransitioning(): boolean {
+    return this.tweenFinish !== null;
   }
 
-  pauseSnap(): void {
-    if (!this.isEink) {
-      this.frameDoc.documentElement.setAttribute('data-mb-snap-paused', '1');
+  /**
+   * Synchronously completes any in-flight page-turn tween (`html.scrollLeft` -> target page)
+   * so consecutive rapid flicks or taps land cleanly on the committed page with zero dropped turns.
+   */
+  settlePendingTransition(): void {
+    const finish = this.tweenFinish;
+    if (finish !== null) {
+      finish();
     }
   }
 
-  resumeSnap(): void {
-    this.frameDoc.documentElement.removeAttribute('data-mb-snap-paused');
+  /**
+   * Cancels any live drag offset (and settles any pending transition), aligning `html.scrollLeft`
+   * back to `currentPage`.
+   */
+  cancelDrag(): void {
+    this.settlePendingTransition();
+    this.frameDoc.documentElement.scrollLeft = this.targetScrollLeftForPage(this.currentPage);
   }
 
   updateGeometry(next: PaginationGeometry, isEink?: boolean): void {
-    this.cancelTween();
+    this.settlePendingTransition();
     if (isEink !== undefined) {
       this.isEink = isEink;
     }
@@ -194,14 +205,6 @@ export class Paginator {
     this.ensureSentinel();
     this.scaleOversizedBlocks();
     this.measure();
-  }
-
-  private cancelTween(): void {
-    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.tweenRaf);
-      this.tweenRaf = null;
-    }
-    this.resumeSnap();
   }
 
   private invalidateCaches(): void {
@@ -228,9 +231,7 @@ export class Paginator {
   /**
    * Ensures `html.scrollWidth >= S * Vw` even when trailing end padding (`G/2`) or an empty
    * trailing spread column (`n = 2`, odd `K`) would otherwise cause `scrollLeft` to clamp short
-   * of `(S - 1) * Vw` on the last page of a render unit. In normal mode (`!isEink`), also
-   * maintains invisible per-page CSS Scroll Snap targets (`#mb-snap-track`) so native 120Hz
-   * compositor scrolling (`UIScrollView` / Blink `cc`) snaps cleanly to every page boundary.
+   * of `(S - 1) * Vw` on the last page of a render unit.
    */
   private syncScrollExtentSpacer(screenCount: number): void {
     const html = this.frameDoc.documentElement;
@@ -249,54 +250,6 @@ export class Paginator {
     } else {
       spacer.style.cssText = `position:absolute;top:0;left:${totalPx - 1}px;width:1px;height:1px;pointer-events:none;`;
     }
-
-    if (this.isEink) {
-      html.removeAttribute('data-mb-single-page');
-      html.removeAttribute('data-mb-snap-paused');
-      html.removeAttribute('data-mb-selection-lock');
-      const existingTrack = this.frameDoc.getElementById('mb-snap-track');
-      if (existingTrack) existingTrack.remove();
-      this.snapTrackKey = '';
-      return;
-    }
-
-    if (screenCount <= 1) {
-      html.setAttribute('data-mb-single-page', '1');
-    } else {
-      html.removeAttribute('data-mb-single-page');
-    }
-
-    const nextKey = `${screenCount}:${this.geom.Vw}:${negRtl ? 'r' : 'l'}`;
-    if (nextKey === this.snapTrackKey) {
-      return;
-    }
-    this.snapTrackKey = nextKey;
-
-    let track = this.frameDoc.getElementById('mb-snap-track');
-    if (screenCount <= 1) {
-      if (track) track.replaceChildren();
-      return;
-    }
-    const edgeProp = negRtl ? 'right' : 'left';
-    if (!track) {
-      track = this.frameDoc.createElement('div');
-      track.id = 'mb-snap-track';
-      track.setAttribute('data-mb-skip', '');
-      track.setAttribute('aria-hidden', 'true');
-      html.appendChild(track);
-    }
-    // Align the track origin with `html`'s inline-start edge (`right: 0` for negative RTL so
-    // `stop[0]` covers `[0, Vw]` instead of `[-Vw, 0]`).
-    track.style.cssText = `position:absolute;top:0;${edgeProp}:0;width:0;height:0;overflow:visible;pointer-events:none;`;
-
-    const frag = this.frameDoc.createDocumentFragment();
-    const Vw = this.geom.Vw;
-    for (let s = 0; s < screenCount; s++) {
-      const stop = this.frameDoc.createElement('div');
-      stop.style.cssText = `position:absolute;top:0;${edgeProp}:${s * Vw}px;width:${Vw}px;height:1px;scroll-snap-align:start;scroll-snap-stop:always;pointer-events:none;`;
-      frag.appendChild(stop);
-    }
-    track.replaceChildren(frag);
   }
 
   private scaleOversizedBlocks(): void {
@@ -319,6 +272,9 @@ export class Paginator {
    * (`ARCHITECTURE.md` §6.3 — never relies on `scrollWidth` padding ambiguities).
    */
   measure(): { columnCount: number; pageCount: number } {
+    if (this.tweenFinish !== null) {
+      this.settlePendingTransition();
+    }
     this.invalidateCaches();
     if (this.sectionDoc.isCoverLike) {
       this.columnCount = 1;
@@ -369,68 +325,35 @@ export class Paginator {
   }
 
   /**
-   * Synchronizes `currentPage` from native compositor scroll (`scrollend` / settle)
-   * without writing `scrollLeft` or interrupting GPU scroll physics.
-   */
-  syncPageFromScroll(): { readonly page: number; readonly changed: boolean } {
-    const html = this.frameDoc.documentElement;
-    const Vw = Math.max(1, this.geom.Vw);
-    const negRtl = this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc);
-    const signed = negRtl ? -html.scrollLeft : html.scrollLeft;
-    const page = Math.max(0, Math.min(this.screenCount - 1, Math.round(signed / Vw)));
-    const changed = page !== this.currentPage;
-    this.currentPage = page;
-    return { page, changed };
-  }
-
-  /**
-   * Returns logical overscroll past chapter boundaries (`> 0` past last page toward next unit,
-   * `< 0` before page 0 toward prev unit, `0` while inside `[0, (S - 1) * Vw]`).
-   * Non-zero during iOS/macOS `WKChildScrollView` rubber-banding at chapter edges.
-   */
-  getBoundaryOverscroll(): number {
-    const sl = this.frameDoc.documentElement.scrollLeft;
-    const maxMag = Math.max(0, (this.screenCount - 1) * this.geom.Vw);
-    if (this.dir === 'rtl' && usesNegativeRtlScroll(this.frameDoc)) {
-      if (sl < -maxMag) return -maxMag - sl;
-      if (sl > 0) return -sl;
-      return 0;
-    }
-    if (sl > maxMag) return sl - maxMag;
-    if (sl < 0) return sl;
-    return 0;
-  }
-
-  /**
-   * Applies a live 1:1 horizontal pointer drag offset (`dx` in screen px, `< 0` when dragging left,
-   * `> 0` when dragging right) relative to `currentPage`, revealing the adjacent page content
-   * continuously from the viewport edge in normal mode (`!isEink`).
+   * Applies a live 1:1 horizontal drag offset (`dx` in screen px, `< 0` when dragging left,
+   * `> 0` when dragging right) relative to `currentPage` via `html.scrollLeft` (`ARCHITECTURE.md` §6.3:
+   * never promotes a giant multicol `body` `transform` layer, guaranteeing zero blank tiles deep in long chapters).
    */
   setDragOffset(dx: number): void {
-    if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.tweenRaf);
-      this.tweenRaf = null;
+    if (this.tweenFinish !== null) {
+      this.settlePendingTransition();
     }
-    this.pauseSnap();
     const html = this.frameDoc.documentElement;
     const maxMag = Math.max(0, (this.screenCount - 1) * this.geom.Vw);
     const base = this.targetScrollLeftForPage(this.currentPage);
 
     if (this.dir === 'rtl') {
       if (usesNegativeRtlScroll(this.frameDoc)) {
-        const next = Math.max(-maxMag, Math.min(0, base - dx));
-        html.scrollLeft = next;
+        html.scrollLeft = Math.max(-maxMag, Math.min(0, base - dx));
       } else {
-        const next = Math.max(0, Math.min(maxMag, base + dx));
-        html.scrollLeft = next;
+        html.scrollLeft = Math.max(0, Math.min(maxMag, base + dx));
       }
       return;
     }
 
-    const next = Math.max(0, Math.min(maxMag, base - dx));
-    html.scrollLeft = next;
+    html.scrollLeft = Math.max(0, Math.min(maxMag, base - dx));
   }
 
+  /**
+   * Navigates to `page`. In normal mode (`!isEink`), intra-chapter turns and cancelled drag
+   * spring-backs tween `html.scrollLeft` using a velocity-matched monotone cubic Hermite curve
+   * (`ARCHITECTURE.md` §6.3 — zero giant-layer promotion, zero overshoot, seamless flick handoff).
+   */
   goToPage(
     page: number,
     options?: {
@@ -441,7 +364,9 @@ export class Paginator {
       readonly onSettled?: () => void;
     },
   ): number {
-    this.cancelTween();
+    if (this.tweenFinish !== null) {
+      this.settlePendingTransition();
+    }
 
     const targetPage = Math.max(0, Math.min(this.screenCount - 1, page));
     this.currentPage = targetPage;
@@ -462,7 +387,6 @@ export class Paginator {
       Math.abs(html.scrollLeft - targetScroll) > 1;
 
     if (!shouldAnimate) {
-      this.resumeSnap();
       html.scrollLeft = targetScroll;
       options?.onSettled?.();
       return targetPage;
@@ -479,8 +403,8 @@ export class Paginator {
     const durationMs =
       options?.durationMs ??
       (vToward > 0.05
-        ? Math.max(90, Math.min(210, Math.round(dist / Math.max(0.85, vToward * 0.55 + 0.85))))
-        : Math.max(100, Math.min(185, Math.round(95 + (dist / Math.max(1, this.geom.Vw)) * 85))));
+        ? Math.max(85, Math.min(185, Math.round(dist / Math.max(0.95, vToward * 0.6 + 0.95))))
+        : Math.max(95, Math.min(180, Math.round(90 + (dist / Math.max(1, this.geom.Vw)) * 85))));
 
     // Velocity-matched monotone cubic Hermite (`m0 in [1.2, 3.0]` guarantees `h'(t) >= 0`, zero overshoot)
     const m0 =
@@ -488,16 +412,43 @@ export class Paginator {
         ? Math.max(1.2, Math.min(3.0, (vToward * durationMs) / Math.max(1, dist)))
         : 2.65;
 
-    this.pauseSnap();
+    let finished = false;
+    const detach = (): void => {
+      if (this.tweenRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.tweenRaf);
+        this.tweenRaf = null;
+      }
+      if (this.tweenFinish === finish) {
+        this.tweenFinish = null;
+      }
+      if (this.tweenAbort === abort) {
+        this.tweenAbort = null;
+      }
+    };
+
+    const abort = (): void => {
+      if (finished) return;
+      finished = true;
+      detach();
+    };
+
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      detach();
+      html.scrollLeft = targetScroll;
+      options?.onSettled?.();
+    };
+
+    this.tweenFinish = finish;
+    this.tweenAbort = abort;
     const t0 = performance.now();
 
     const tick = (now: number): void => {
+      if (finished) return;
       const elapsed = now - t0;
       if (elapsed >= durationMs) {
-        html.scrollLeft = targetScroll;
-        this.tweenRaf = null;
-        this.resumeSnap();
-        options?.onSettled?.();
+        finish();
         return;
       }
       const p = Math.max(0, Math.min(1, elapsed / durationMs));
@@ -695,9 +646,12 @@ export class Paginator {
       hi = Math.min(hi, Math.max(lo, nextCached.offset - unitStart));
     }
 
-    // If `clampedPage` is currently visible, use O(1) top-of-column caret probe to shrink `hi`
+    // If `clampedPage` is currently visible and stationary, use O(1) top-of-column caret probe to shrink `hi`
     const html = this.frameDoc.documentElement;
-    if (Math.abs(html.scrollLeft - this.targetScrollLeftForPage(clampedPage)) <= 2) {
+    if (
+      this.tweenFinish === null &&
+      Math.abs(html.scrollLeft - this.targetScrollLeftForPage(clampedPage)) <= 2
+    ) {
       const probeX =
         this.dir === 'rtl' ? this.geom.Vw - this.geom.G / 2 - 8 : this.geom.G / 2 + 8;
       const probeY = this.geom.pt + Math.round(this.geom.fontSizePx * 0.85);
@@ -762,7 +716,9 @@ export class Paginator {
   }
 
   destroy(): void {
-    this.cancelTween();
+    this.tweenAbort?.();
+    this.tweenFinish = null;
+    this.tweenAbort = null;
     this.firstLocatorCache.clear();
     this.pageOfCache.clear();
   }

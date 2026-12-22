@@ -24,6 +24,16 @@ const USER_OWNED_IMPORTANT_PROPS = new Set([
   '-webkit-hyphens',
   'widows',
   'orphans',
+  'overflow',
+  'overflow-x',
+  'overflow-y',
+  'touch-action',
+  'overscroll-behavior',
+  'overscroll-behavior-x',
+  'overscroll-behavior-y',
+  'pointer-events',
+  'transform',
+  'transition',
 ]);
 
 const FORBIDDEN_COLUMN_PROPS = new Set([
@@ -538,7 +548,13 @@ function sanitizeDeclarationsBlock(
       continue;
     }
 
-    if (FORBIDDEN_COLUMN_PROPS.has(prop)) {
+    if (
+      FORBIDDEN_COLUMN_PROPS.has(prop) ||
+      prop === '-webkit-overflow-scrolling' ||
+      prop === 'scroll-snap-type' ||
+      prop === 'scroll-snap-align' ||
+      prop === 'scroll-snap-stop'
+    ) {
       continue;
     }
 

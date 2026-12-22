@@ -82,7 +82,6 @@ export function resolveFrameSandboxAttribute(hostDoc: Document = document): stri
 export interface FrameGestureCallbacks {
   onPrevPage(velocityPxPerMs?: number): void;
   onNextPage(velocityPxPerMs?: number): void;
-  onNativePageSettled?(page: number): void;
   onToggleChrome(): void;
   onInternalLink(rawTarget: string): void;
   onExternalLink(url: string): void;
@@ -242,13 +241,21 @@ export class SectionFrameManager {
   private isEink = false;
   private edgeTweenTimer: ReturnType<typeof setTimeout> | null = null;
   private edgeTweenCancel: (() => void) | null = null;
+  private edgeTweenSettle: (() => void) | null = null;
   private edgeAlreadySlid = false;
   private generation = 0;
   private disposed = false;
+  private readonly onStagePointerDown: () => void;
 
   constructor(stageEl: HTMLElement, callbacks: FrameGestureCallbacks) {
     this.stageEl = stageEl;
     this.callbacks = callbacks;
+    // Settle any in-flight chapter-edge commit if the user touches the incoming `pointerEvents: none`
+    // neighbor half of the stage mid-animation, preventing a dropped rapid second swipe.
+    this.onStagePointerDown = () => {
+      this.settlePendingEdgeCommit();
+    };
+    this.stageEl.addEventListener('pointerdown', this.onStagePointerDown);
   }
 
   getActive(): FilledFrameUnit | null {
@@ -329,10 +336,25 @@ export class SectionFrameManager {
       clearTimeout(this.edgeTweenTimer);
       this.edgeTweenTimer = null;
     }
+    this.edgeTweenSettle = null;
     if (this.edgeTweenCancel !== null) {
       const cancel = this.edgeTweenCancel;
       this.edgeTweenCancel = null;
       cancel();
+    }
+  }
+
+  /**
+   * Synchronously completes an in-flight chapter-edge commit transition (ONLY invoked by a new
+   * user `pointerdown` gesture, never by `resetEdgeTransforms`/`renderActive`/`disposeAll`).
+   */
+  private settlePendingEdgeCommit(): void {
+    const settle = this.edgeTweenSettle;
+    if (settle !== null) {
+      this.edgeTweenSettle = null;
+      settle();
+    } else if (this.edgeTweenCancel !== null) {
+      this.cancelEdgeTween();
     }
   }
 
@@ -469,9 +491,12 @@ export class SectionFrameManager {
     readonly frameHeight: number;
     readonly safeTop: number;
     readonly safeBottom: number;
-  }): Promise<FilledFrameUnit> {
+  }): Promise<FilledFrameUnit | null> {
     this.isEink = options.isEink;
     this.cancelEdgeTween();
+    if (this.disposed) {
+      return null;
+    }
     const myGen = ++this.generation;
     const layoutSig = buildLayoutSignature(options);
 
@@ -521,6 +546,7 @@ export class SectionFrameManager {
       }
 
       this.activeUnit = promoted;
+      promoted.frameDoc.getSelection()?.removeAllRanges();
       const geom = promoted.matchesLayout(layoutSig)
         ? promoted.paginator.getGeometry()
         : computeGeomFor(options.sectionDoc);
@@ -586,6 +612,7 @@ export class SectionFrameManager {
       }
 
       this.activeUnit = promoted;
+      promoted.frameDoc.getSelection()?.removeAllRanges();
       const geom = promoted.matchesLayout(layoutSig)
         ? promoted.paginator.getGeometry()
         : computeGeomFor(options.sectionDoc);
@@ -619,7 +646,7 @@ export class SectionFrameManager {
     const unit = await this.createFilledUnit(options, true, 'active', layoutSig);
     if (this.disposed || this.generation !== myGen) {
       unit.dispose();
-      return this.activeUnit ?? unit;
+      return this.disposed ? null : this.activeUnit;
     }
     const oldActive = this.activeUnit;
     this.prevUnit?.dispose();
@@ -900,8 +927,11 @@ export class SectionFrameManager {
         clearTimeout(this.edgeTweenTimer);
         this.edgeTweenTimer = null;
       }
-      if (this.edgeTweenCancel === cleanupOnly) {
+      if (this.edgeTweenCancel === cancel) {
         this.edgeTweenCancel = null;
+      }
+      if (this.edgeTweenSettle === complete) {
+        this.edgeTweenSettle = null;
       }
       actEl.style.transition = '';
       this.setFrameDragging(actEl, false);
@@ -918,8 +948,22 @@ export class SectionFrameManager {
       if (nbrEl) {
         const nX = neighborOffsetSign * Vw + targetDx;
         nbrEl.style.transform = nX === 0 ? '' : `translate3d(${nX}px, 0, 0)`;
+        if (targetDx === 0) {
+          nbrEl.style.visibility = 'hidden';
+        }
       }
       onDone();
+    };
+
+    // Cancellation is strictly cleanup-only (NEVER invokes `onDone()` — prevents re-entrant double-turns).
+    const cancel = (): void => {
+      if (finished) return;
+      cleanupOnly();
+      actEl.style.transform = '';
+      if (nbrEl) {
+        nbrEl.style.transform = '';
+        nbrEl.style.visibility = 'hidden';
+      }
     };
 
     const onEnd = (ev: TransitionEvent): void => {
@@ -928,8 +972,8 @@ export class SectionFrameManager {
       }
     };
 
-    // Cancellation ONLY cleans up styles & listeners — NEVER fires `onDone()` (prevents double-turns!)
-    this.edgeTweenCancel = cleanupOnly;
+    this.edgeTweenCancel = cancel;
+    this.edgeTweenSettle = targetDx !== 0 ? complete : null;
     actEl.addEventListener('transitionend', onEnd);
     actEl.addEventListener('transitioncancel', onEnd);
     actEl.style.transition = `transform ${durationMs}ms ${ease}`;
@@ -1104,6 +1148,9 @@ export class SectionFrameManager {
       matchesLayout: (signature: string) => signature === currentLayoutSig,
       updateStylesAndLayout: (nextSettings, nextEink, nextGeom, nextFrameWidth, nextLayoutSig) => {
         if (disposed) return;
+        // Settle any in-flight page turn before mutating iframe dimensions / stylesheet so
+        // `onSettled` never observes mismatched CSS with old geometry.
+        paginator.settlePendingTransition();
         if (nextFrameWidth !== undefined) {
           currentFrameWidth = nextFrameWidth;
         }
@@ -1157,34 +1204,36 @@ export class SectionFrameManager {
     sectionDoc: SectionDoc,
   ): () => void {
     const hostDoc = this.stageEl.ownerDocument;
-    const htmlEl = frameDoc.documentElement;
     let cachedRectLeft = 0;
     let cachedRectTop = 0;
-    // Exact `translate3d(X, 0, 0)` currently applied to `iframe`: added back to `cachedRectLeft`
-    // so `frameDoc` `clientX` converts to stationary host coordinates with ZERO `getBoundingClientRect()`
-    // layout reads and ZERO period-2 oscillation during edge drags!
+    // Exact `translate3d(X, 0, 0)` currently applied to `iframe` during chapter-boundary drags:
+    // added back to `cachedRectLeft` so `frameDoc` `clientX` converts to stationary host
+    // coordinates with ZERO `getBoundingClientRect()` layout reads and ZERO oscillation.
     let appliedEdgeTransformX = 0;
     let startStationaryX = 0;
     let startStationaryY = 0;
     let dragOriginX = 0;
     let downClientX = 0;
     let downClientY = 0;
-    let downScrollLeft = 0;
     let downTime = 0;
     let pointerActive = false;
     let activePointerId: number | null = null;
-    let activePointerType = 'mouse';
     let dragLocked = false;
     let dragKind: 'none' | 'intra' | 'edge' = 'none';
     let lastDragDx = 0;
+    let lastAppliedDx = Number.NaN;
     let hadSelectionOnDown = false;
     let lastImageTap: { target: Element; time: number; timer: ReturnType<typeof setTimeout> } | null = null;
     let lastWheelAt = 0;
     let relayoutDebounce: ReturnType<typeof setTimeout> | null = null;
 
-    // Sliding 80ms pointer velocity window (immune to jitter and zero-delta finger-lift events)
+    // Sliding 80ms pointer velocity window (immune to jitter and duplicate finger-lift coords)
     const velocitySamples: Array<{ x: number; t: number }> = [];
     const pushVelocitySample = (x: number, now: number): void => {
+      const prev = velocitySamples[velocitySamples.length - 1];
+      if (prev && prev.x === x && now - prev.t < 24) {
+        return;
+      }
       velocitySamples.push({ x, t: now });
       while (velocitySamples.length > 6 || (velocitySamples.length > 2 && now - velocitySamples[0]!.t > 80)) {
         velocitySamples.shift();
@@ -1201,31 +1250,6 @@ export class SectionFrameManager {
       if (dt < 4 || now - last.t > 90) return 0;
       return (last.x - first.x) / dt;
     };
-
-    // Touch-specific state (tracks active finger count, Android/Blink edge handoff & iOS rubber-band)
-    let activeTouchCount = 0;
-    let touchCanceledIntoNativeScroll = false;
-    let touchEdgeActive = false;
-    let touchEdgeConsumed = false;
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let touchStartScroll = 0;
-    let touchStartTime = 0;
-    let touchNativeScrollSeen = false;
-    let touchEdgeLocked = false;
-    let touchEdgeOriginX = 0;
-    let touchEdgeLastDx = 0;
-    let touchEdgeRaf: number | null = null;
-    let touchEdgePendingDx: number | null = null;
-    const touchVelSamples: Array<{ x: number; t: number }> = [];
-
-    // Native scroll-snap settle + iOS rubber-band boundary state
-    let scrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
-    let iosOverscrollPeak = 0;
-    let iosOverscrollDir: -1 | 0 | 1 = 0;
-    let iosOverscrollStartAt = 0;
-    let iosOverscrollLastAbs = 0;
-    let iosOverscrollCommitted = false;
 
     const getStationaryPoint = (e: PointerEvent): { x: number; y: number } => {
       if (e.view && e.view !== frameDoc.defaultView) {
@@ -1299,165 +1323,6 @@ export class SectionFrameManager {
       }
     };
 
-    const clearIosOverscrollPeek = (): void => {
-      if (iosOverscrollDir === 0) return;
-      iosOverscrollPeak = 0;
-      iosOverscrollDir = 0;
-      iosOverscrollStartAt = 0;
-      iosOverscrollLastAbs = 0;
-      if (!this.isEdgeAnimating()) {
-        for (const nbr of [this.prevUnit, this.nextUnit]) {
-          if (nbr) {
-            nbr.iframe.style.visibility = 'hidden';
-            nbr.iframe.style.transform = '';
-            nbr.iframe.style.zIndex = '1';
-            this.setFrameDragging(nbr.iframe, false);
-          }
-        }
-      }
-    };
-
-    const commitIosOverscroll = (dir: -1 | 1, peekPx: number): void => {
-      iosOverscrollCommitted = true;
-      iosOverscrollPeak = 0;
-      iosOverscrollDir = 0;
-      iosOverscrollLastAbs = 0;
-      const wantsNext = dir > 0;
-      const neighbor = wantsNext ? this.nextUnit : this.prevUnit;
-      const Vw = paginator.getGeometry().Vw;
-      const isRtl = sectionDoc.dir === 'rtl';
-      const screenSign: -1 | 1 = wantsNext ? (isRtl ? 1 : -1) : isRtl ? -1 : 1;
-      const offsetSign: -1 | 1 = screenSign < 0 ? 1 : -1;
-
-      htmlEl.scrollLeft = paginator.targetScrollLeftForPage(paginator.getCurrentPage());
-      if (neighbor) {
-        const curDx = screenSign * Math.min(Vw, peekPx);
-        const targetDx = screenSign * Vw;
-        this.animateEdgeTransition(
-          curDx,
-          targetDx,
-          neighbor,
-          offsetSign,
-          () => {
-            iosOverscrollCommitted = false;
-            appliedEdgeTransformX = 0;
-            this.edgeAlreadySlid = true;
-            if (wantsNext) this.callbacks.onNextPage();
-            else this.callbacks.onPrevPage();
-          },
-          screenSign * 0.9,
-        );
-      } else {
-        iosOverscrollCommitted = false;
-        resetLocalEdgeState();
-        if (wantsNext) this.callbacks.onNextPage();
-        else this.callbacks.onPrevPage();
-      }
-    };
-
-    const handleNativeScrollSettled = (): void => {
-      if (scrollSettleTimer !== null) {
-        clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = null;
-      }
-      if (this.isEink || this.activeUnit?.iframe !== iframe) return;
-      if (paginator.isTweening()) return;
-      if (pointerActive && activePointerType === 'mouse' && dragLocked) return;
-      if (activeTouchCount > 0) return;
-      if (Math.abs(paginator.getBoundaryOverscroll()) > 1) return;
-
-      iosOverscrollCommitted = false;
-      clearIosOverscrollPeek();
-
-      const { page, changed } = paginator.syncPageFromScroll();
-      if (changed) {
-        if (getNonEmptySelection() !== null) {
-          frameDoc.getSelection()?.removeAllRanges();
-          htmlEl.removeAttribute('data-mb-selection-lock');
-          this.callbacks.onSelectionChange(null);
-        }
-        this.callbacks.onNativePageSettled?.(page);
-      }
-    };
-
-    const onFrameScroll = (): void => {
-      if (this.isEink || this.activeUnit?.iframe !== iframe) return;
-      if (paginator.isTweening()) return;
-      if (pointerActive && activePointerType === 'mouse' && dragLocked) return;
-
-      // Check iOS/macOS rubber-band overscroll past chapter boundary (`over > 0` next, `over < 0` prev)
-      const over = paginator.getBoundaryOverscroll();
-      if (Math.abs(over) > 1 && !iosOverscrollCommitted && !this.isEdgeAnimating()) {
-        const wantsNext = over > 0;
-        const wantsPrev = over < 0;
-        const neighbor = wantsNext ? this.nextUnit : wantsPrev ? this.prevUnit : null;
-        const dir: -1 | 1 = wantsNext ? 1 : -1;
-        const absOver = Math.abs(over);
-        const now = performance.now();
-
-        if (iosOverscrollDir !== dir) {
-          iosOverscrollDir = dir;
-          iosOverscrollPeak = absOver;
-          iosOverscrollStartAt = now;
-        } else if (absOver > iosOverscrollPeak) {
-          iosOverscrollPeak = absOver;
-        }
-        iosOverscrollLastAbs = absOver;
-
-        const Vw = paginator.getGeometry().Vw;
-        const isRtl = sectionDoc.dir === 'rtl';
-        const screenSign: -1 | 1 = wantsNext ? (isRtl ? 1 : -1) : isRtl ? -1 : 1;
-        const peekPx = Math.min(Vw, absOver);
-
-        if (neighbor) {
-          const offsetSign: -1 | 1 = screenSign < 0 ? 1 : -1;
-          this.setFrameDragging(neighbor.iframe, true);
-          // Raise peeking neighbor above active iframe so it is visible 1:1 with the rubber-band reveal
-          neighbor.iframe.style.zIndex = '3';
-          neighbor.iframe.style.visibility = 'visible';
-          neighbor.iframe.style.transform = `translate3d(${(offsetSign * Vw + screenSign * peekPx).toFixed(2)}px, 0, 0)`;
-        }
-
-        // Only evaluate scroll-rebound commit when iOS `WKChildScrollView` cancelled JS touches (`touchcancel`),
-        // so slow pull-back with finger still down never commits prematurely.
-        if (touchCanceledIntoNativeScroll && activeTouchCount === 0) {
-          const isQuickFlick = iosOverscrollPeak >= 24 && now - iosOverscrollStartAt <= 280;
-          const reboundingAfterPull =
-            absOver < iosOverscrollPeak - 6 && (iosOverscrollPeak >= 36 || isQuickFlick);
-          if (reboundingAfterPull) {
-            touchCanceledIntoNativeScroll = false;
-            commitIosOverscroll(dir, peekPx);
-            return;
-          }
-        }
-      } else if (Math.abs(over) <= 1 && iosOverscrollDir !== 0) {
-        // Handle single-frame snap-back from peak straight to 0 after iOS touchcancel flick
-        const dir = iosOverscrollDir;
-        const peak = iosOverscrollPeak;
-        const quick = performance.now() - iosOverscrollStartAt <= 280;
-        clearIosOverscrollPeek();
-        if (
-          touchCanceledIntoNativeScroll &&
-          activeTouchCount === 0 &&
-          !iosOverscrollCommitted &&
-          (peak >= 36 || (quick && peak >= 24))
-        ) {
-          touchCanceledIntoNativeScroll = false;
-          commitIosOverscroll(dir, 0);
-          return;
-        }
-      }
-
-      if (activeTouchCount === 0) {
-        if (scrollSettleTimer !== null) clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = setTimeout(handleNativeScrollSettled, 95);
-      }
-    };
-
-    const onFrameScrollEnd = (): void => {
-      handleNativeScrollSettled();
-    };
-
     const onClickCapture = (e: MouseEvent): void => {
       const target = e.target as Element | null;
       const anchor = target?.closest?.('a');
@@ -1466,254 +1331,69 @@ export class SectionFrameManager {
       }
     };
 
-    const cancelActiveTouchEdge = (): void => {
-      if (touchEdgeRaf !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(touchEdgeRaf);
-        touchEdgeRaf = null;
-      }
-      touchEdgePendingDx = null;
-      if (touchEdgeLocked) {
-        touchEdgeLocked = false;
-        resetLocalEdgeState();
-      }
-      touchEdgeActive = false;
-    };
-
-    const onTouchStart = (e: TouchEvent): void => {
-      activeTouchCount = e.touches.length;
-      touchCanceledIntoNativeScroll = false;
-      iosOverscrollCommitted = false;
-      if (this.isEink || e.touches.length !== 1) {
-        cancelActiveTouchEdge();
-        return;
-      }
-      touchEdgeConsumed = false;
-      if (getNonEmptySelection() !== null) {
-        cancelActiveTouchEdge();
-        return;
-      }
-      if (paginator.getPageCount() <= 1) {
-        // Single-page unit (`data-mb-single-page="1"`) uses pointer events directly
-        cancelActiveTouchEdge();
-        return;
-      }
-      const touch = e.touches[0]!;
-      const rect = iframe.getBoundingClientRect();
-      cachedRectLeft = rect.left;
-      cachedRectTop = rect.top;
-      appliedEdgeTransformX = 0;
-      const sx = cachedRectLeft + touch.clientX;
-      const sy = cachedRectTop + touch.clientY;
-      touchEdgeActive = true;
-      touchStartX = sx;
-      touchStartY = sy;
-      touchStartScroll = htmlEl.scrollLeft;
-      touchStartTime = performance.now();
-      touchNativeScrollSeen = false;
-      touchEdgeLocked = false;
-      touchEdgeOriginX = sx;
-      touchEdgeLastDx = 0;
-      touchVelSamples.length = 0;
-      touchVelSamples.push({ x: sx, t: touchStartTime });
-    };
-
-    const onTouchMove = (e: TouchEvent): void => {
-      if (!touchEdgeActive || this.isEink || e.touches.length !== 1) return;
-      if (Math.abs(htmlEl.scrollLeft - touchStartScroll) > 1.5) {
-        // Native compositor scroll-snap owns this intra-chapter gesture — hands off!
-        touchNativeScrollSeen = true;
-        if (touchEdgeLocked) {
-          touchEdgeLocked = false;
+    const abortActivePointerDrag = (): void => {
+      if (dragLocked) {
+        paginator.cancelDrag();
+        if (this.activeUnit?.iframe === iframe) {
           resetLocalEdgeState();
-        }
-        return;
-      }
-      if (touchNativeScrollSeen) return;
-
-      const touch = e.touches[0]!;
-      const sx = cachedRectLeft + appliedEdgeTransformX + touch.clientX;
-      const sy = cachedRectTop + touch.clientY;
-      const now = performance.now();
-      touchVelSamples.push({ x: sx, t: now });
-      while (
-        touchVelSamples.length > 6 ||
-        (touchVelSamples.length > 2 && now - touchVelSamples[0]!.t > 80)
-      ) {
-        touchVelSamples.shift();
-      }
-
-      const rawDx = sx - touchStartX;
-      const rawDy = sy - touchStartY;
-      const curPage = paginator.getCurrentPage();
-      const totalPages = paginator.getPageCount();
-      const isRtl = sectionDoc.dir === 'rtl';
-      const wantsNext = isRtl ? rawDx > 0 : rawDx < 0;
-      const wantsPrev = isRtl ? rawDx < 0 : rawDx > 0;
-      const atBoundaryOutward =
-        (wantsNext && curPage + 1 >= totalPages) || (wantsPrev && curPage <= 0);
-
-      if (!touchEdgeLocked) {
-        if (!atBoundaryOutward) return;
-        if (Math.abs(rawDx) > 8 && Math.abs(rawDx) > 1.25 * Math.abs(rawDy)) {
-          touchEdgeLocked = true;
-          touchEdgeConsumed = true;
-          touchEdgeOriginX = touchStartX + Math.sign(rawDx) * 8;
         } else {
-          return;
+          appliedEdgeTransformX = 0;
         }
       }
-
-      const dx = sx - touchEdgeOriginX;
-      touchEdgeLastDx = dx;
-      touchEdgePendingDx = dx;
-      if (touchEdgeRaf === null && typeof requestAnimationFrame === 'function') {
-        touchEdgeRaf = requestAnimationFrame(() => {
-          touchEdgeRaf = null;
-          if (!touchEdgeLocked || touchEdgePendingDx === null) return;
-          const pending = touchEdgePendingDx;
-          touchEdgePendingDx = null;
-          const nextDir = isRtl ? pending > 0 : pending < 0;
-          const prevDir = isRtl ? pending < 0 : pending > 0;
-          applyEdgeDragVisual(pending, nextDir, prevDir);
-        });
-      }
-    };
-
-    const finishTouchEdge = (isCancel: boolean): void => {
-      if (touchEdgeRaf !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(touchEdgeRaf);
-        touchEdgeRaf = null;
-      }
-      touchEdgePendingDx = null;
-      const wasLocked = touchEdgeLocked;
-      touchEdgeActive = false;
-      touchEdgeLocked = false;
-      if (!wasLocked) return;
-
-      const dx = touchEdgeLastDx;
-      const now = performance.now();
-      let velX = 0;
-      if (touchVelSamples.length >= 2) {
-        const first = touchVelSamples[0]!;
-        const last = touchVelSamples[touchVelSamples.length - 1]!;
-        const dt = last.t - first.t;
-        if (dt >= 4 && now - last.t <= 90) {
-          velX = (last.x - first.x) / dt;
-        }
-      }
-
-      if (isCancel && appliedEdgeTransformX === 0) {
-        resetLocalEdgeState();
-        return;
-      }
-
-      const Vw = paginator.getGeometry().Vw;
-      const isRtl = sectionDoc.dir === 'rtl';
-      const wantsNext = isRtl ? dx > 0 : dx < 0;
-      const wantsPrev = isRtl ? dx < 0 : dx > 0;
-      const absDx = Math.abs(dx);
-      const flickInDir =
-        now - touchStartTime <= 320 && absDx >= 32 && velX * Math.sign(dx) >= 0.42;
-      const shouldCommit = !isCancel && (absDx >= Math.min(84, Vw * 0.22) || flickInDir);
-
-      const neighbor = wantsNext ? this.nextUnit : wantsPrev ? this.prevUnit : null;
-      const clampedDx = neighbor ? Math.max(-Vw, Math.min(Vw, dx)) : dx * 0.22;
-      const offsetSign: -1 | 1 = dx < 0 ? 1 : -1;
-
-      if (shouldCommit && neighbor) {
-        const targetDx = dx < 0 ? -Vw : Vw;
-        this.animateEdgeTransition(
-          clampedDx,
-          targetDx,
-          neighbor,
-          offsetSign,
-          () => {
-            appliedEdgeTransformX = 0;
-            this.edgeAlreadySlid = true;
-            if (wantsNext) this.callbacks.onNextPage(velX);
-            else this.callbacks.onPrevPage(velX);
-          },
-          velX,
-        );
-      } else if (shouldCommit && !neighbor && (wantsNext || wantsPrev)) {
-        resetLocalEdgeState();
-        if (wantsNext) this.callbacks.onNextPage(velX);
-        else this.callbacks.onPrevPage(velX);
-      } else {
-        this.animateEdgeTransition(
-          clampedDx,
-          0,
-          neighbor,
-          offsetSign,
-          () => {
-            resetLocalEdgeState();
-          },
-          velX,
-        );
-      }
-    };
-
-    const onTouchEnd = (e: TouchEvent): void => {
-      activeTouchCount = e.touches.length;
-      if (e.touches.length > 0) return;
-
-      // Evaluate iOS rubber-band boundary commit strictly on finger release
-      if (iosOverscrollDir !== 0 && !iosOverscrollCommitted && !this.isEdgeAnimating()) {
-        const dir = iosOverscrollDir;
-        const absOver = iosOverscrollLastAbs;
-        const quick = performance.now() - iosOverscrollStartAt <= 280;
-        if (absOver >= 28 || (quick && iosOverscrollPeak >= 22)) {
-          commitIosOverscroll(dir, absOver);
-          return;
-        }
-        clearIosOverscrollPeek();
-      }
-
-      finishTouchEdge(false);
-
-      // Re-schedule native scroll settle once finger lifts (in case scroll already stopped while held)
-      if (!this.isEink && touchNativeScrollSeen) {
-        if (scrollSettleTimer !== null) clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = setTimeout(handleNativeScrollSettled, 95);
-      }
-    };
-
-    const onTouchCancel = (e: TouchEvent): void => {
-      activeTouchCount = e.touches.length;
-      touchCanceledIntoNativeScroll = true;
-      finishTouchEdge(true);
+      pointerActive = false;
+      activePointerId = null;
+      dragLocked = false;
+      dragKind = 'none';
+      lastDragDx = 0;
+      lastAppliedDx = Number.NaN;
     };
 
     const onPointerDown = (e: PointerEvent): void => {
+      if (this.activeUnit?.iframe !== iframe) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+      // Ignore secondary multi-touch pointers while a primary gesture is active; if a new primary
+      // pointer arrives (even reusing the same pointerId after an OS gesture swallowed `pointerup`),
+      // cleanly recover any stranded drag state before reading `getBoundingClientRect()`.
+      if (pointerActive) {
+        if (activePointerId !== null && e.pointerId !== activePointerId && e.isPrimary === false) {
+          return;
+        }
+        abortActivePointerDrag();
+      }
+
       hadSelectionOnDown = getNonEmptySelection() !== null;
       if (e.pointerType === 'mouse' && !hadSelectionOnDown) {
         e.preventDefault();
       }
-      this.cancelEdgeTween();
+
+      // Immediately settle any in-flight page/chapter transition so rapid consecutive swipes
+      // never stall, drop turns, or leave frames mid-flight.
+      paginator.settlePendingTransition();
+      this.settlePendingEdgeCommit();
+      if (this.activeUnit?.iframe !== iframe) return;
+
       // Cache iframe rect once on pointerdown — eliminates per-pointermove getBoundingClientRect() thrash!
       const rect = iframe.getBoundingClientRect();
       cachedRectLeft = rect.left;
       cachedRectTop = rect.top;
       appliedEdgeTransformX = 0;
-      touchEdgeConsumed = false;
 
       const pt = getStationaryPoint(e);
       pointerActive = true;
       activePointerId = e.pointerId;
-      activePointerType = e.pointerType || 'mouse';
       startStationaryX = pt.x;
       startStationaryY = pt.y;
       dragOriginX = pt.x;
       downClientX = e.clientX;
       downClientY = e.clientY;
-      downScrollLeft = htmlEl.scrollLeft;
       downTime = Date.now();
       velocitySamples.length = 0;
       pushVelocitySample(pt.x, performance.now());
       dragLocked = false;
       dragKind = 'none';
       lastDragDx = 0;
+      lastAppliedDx = Number.NaN;
     };
 
     const onPointerMove = (e: PointerEvent): void => {
@@ -1723,14 +1403,13 @@ export class SectionFrameManager {
       ) {
         return;
       }
-      if (this.isEink) return;
-      if (hadSelectionOnDown) return;
-
-      // On multi-page units in normal mode, touch panning is driven by native 120Hz CSS Scroll Snap
-      // (and boundary edge-drags are handled by the passive touch/scroll listeners).
-      if (activePointerType !== 'mouse' && paginator.getPageCount() > 1) {
+      if (this.activeUnit?.iframe !== iframe) {
+        pointerActive = false;
+        activePointerId = null;
         return;
       }
+      if (this.isEink) return;
+      if (hadSelectionOnDown || getNonEmptySelection() !== null) return;
 
       const pt = getStationaryPoint(e);
       const rawDx = pt.x - startStationaryX;
@@ -1738,7 +1417,9 @@ export class SectionFrameManager {
       pushVelocitySample(pt.x, performance.now());
 
       if (!dragLocked) {
-        if (Math.abs(rawDx) > 8 && Math.abs(rawDx) > 1.25 * Math.abs(dy)) {
+        // Generous 45-degree horizontal cone (`|dx| >= |dy|`) since Reader has zero vertical scroll,
+        // so natural one-handed iPhone thumb arcs lock cleanly on the first try.
+        if (Math.abs(rawDx) >= 8 && Math.abs(rawDx) >= Math.abs(dy)) {
           dragLocked = true;
           // Subtract deadzone threshold so drag starts smoothly from 0px without an 8px teleport jump
           dragOriginX = startStationaryX + Math.sign(rawDx) * 8;
@@ -1749,6 +1430,11 @@ export class SectionFrameManager {
 
       const dx = pt.x - dragOriginX;
       lastDragDx = dx;
+      if (!Number.isNaN(lastAppliedDx) && Math.abs(dx - lastAppliedDx) < 0.25) {
+        return;
+      }
+      lastAppliedDx = dx;
+
       const curPage = paginator.getCurrentPage();
       const totalPages = paginator.getPageCount();
       const isRtl = sectionDoc.dir === 'rtl';
@@ -1766,8 +1452,11 @@ export class SectionFrameManager {
         return;
       }
 
-      // At render-unit / chapter edge: keep current unit scrollLeft parked and slide active + neighbor iframes 1:1
-      paginator.setDragOffset(0);
+      // At render-unit / chapter edge (including single-page chapters): park `body` at 0px
+      // and slide active + pre-warmed neighbor iframes 1:1 on the GPU compositor.
+      if (dragKind === 'intra') {
+        paginator.cancelDrag();
+      }
       dragKind = 'edge';
       applyEdgeDragVisual(dx, wantsNext, wantsPrev);
     };
@@ -1806,18 +1495,27 @@ export class SectionFrameManager {
       pointerActive = false;
       activePointerId = null;
 
-      // If Android/Blink passive touch edge-drag already handled this gesture, never double-fire on pointerup!
-      if (touchEdgeConsumed) {
-        touchEdgeConsumed = false;
+      if (this.activeUnit?.iframe !== iframe) {
+        paginator.cancelDrag();
         return;
       }
 
       const now = performance.now();
       const pt = getStationaryPoint(e);
-      const dx = dragLocked ? lastDragDx || pt.x - dragOriginX : pt.x - startStationaryX;
-      const dy = pt.y - startStationaryY;
+      if (!isCancel) {
+        pushVelocitySample(pt.x, now);
+      }
+      const dx = dragLocked
+        ? isCancel
+          ? lastDragDx
+          : pt.x - dragOriginX
+        : isCancel
+          ? 0
+          : pt.x - startStationaryX;
+      const dy = isCancel ? 0 : pt.y - startStationaryY;
       const elapsed = Date.now() - downTime;
       const releaseVel = computeReleaseVelocity(now);
+      const selectionActive = hadSelectionOnDown || getNonEmptySelection() !== null;
 
       if (dragLocked && !this.isEink) {
         const curPage = paginator.getCurrentPage();
@@ -1826,12 +1524,30 @@ export class SectionFrameManager {
         const isRtl = sectionDoc.dir === 'rtl';
         const wantsNext = isRtl ? dx > 0 : dx < 0;
         const wantsPrev = isRtl ? dx < 0 : dx > 0;
+        const dirSign = Math.sign(dx);
         const absDx = Math.abs(dx);
-        const flickInDir = absDx >= 32 && releaseVel * Math.sign(dx) >= 0.42;
-        const shouldCommit =
-          !isCancel && (absDx >= Math.min(84, Vw * 0.22) || flickInDir);
+        const velToward = releaseVel * dirSign;
 
-        if (dragKind === 'intra') {
+        // Apple Books-tuned commit rule:
+        // - Casual short drag (`>= min(52px, 13% of Vw)`) commits unless actively flung back (`velToward <= -0.35`)
+        // - Light flick (`>= 24px` post-deadzone, i.e. `>= 32px` total thumb travel, at `>= 0.28 px/ms`) commits immediately
+        // - Far drag (`>= 42% of Vw`) always commits
+        const distanceCommit = absDx >= Math.min(52, Vw * 0.13) && velToward > -0.35;
+        const flickCommit = absDx >= 24 && velToward >= 0.28;
+        const farDragCommit = absDx >= Vw * 0.42;
+        const shouldCommit =
+          !isCancel &&
+          !selectionActive &&
+          dirSign !== 0 &&
+          (distanceCommit || flickCommit || farDragCommit);
+
+        // Re-derive intra vs edge from final release `dx` so fast direction reversals on `pointerup`
+        // never animate the wrong neighbor or trigger a chapter turn from an intra-chapter position.
+        const finalCanIntra =
+          (wantsNext && curPage + 1 < totalPages) || (wantsPrev && curPage > 0) || dx === 0;
+        const effectiveKind: 'intra' | 'edge' = finalCanIntra ? 'intra' : 'edge';
+
+        if (effectiveKind === 'intra') {
           resetLocalEdgeState();
           if (shouldCommit && wantsNext && curPage + 1 < totalPages) {
             this.callbacks.onNextPage(releaseVel);
@@ -1847,56 +1563,70 @@ export class SectionFrameManager {
           return;
         }
 
-        if (dragKind === 'edge') {
-          const neighbor = wantsNext ? this.nextUnit : wantsPrev ? this.prevUnit : null;
-          const clampedDx = neighbor ? Math.max(-Vw, Math.min(Vw, dx)) : dx * 0.22;
-          const offsetSign: -1 | 1 = dx < 0 ? 1 : -1;
-
-          if (shouldCommit && neighbor) {
-            const targetDx = dx < 0 ? -Vw : Vw;
-            this.animateEdgeTransition(
-              clampedDx,
-              targetDx,
-              neighbor,
-              offsetSign,
-              () => {
-                appliedEdgeTransformX = 0;
-                this.edgeAlreadySlid = true;
-                if (wantsNext) this.callbacks.onNextPage(releaseVel);
-                else this.callbacks.onPrevPage(releaseVel);
-              },
-              releaseVel,
-            );
-          } else if (shouldCommit && !neighbor && (wantsNext || wantsPrev)) {
-            resetLocalEdgeState();
-            if (wantsNext) this.callbacks.onNextPage(releaseVel);
-            else this.callbacks.onPrevPage(releaseVel);
-          } else {
-            this.animateEdgeTransition(
-              clampedDx,
-              0,
-              neighbor,
-              offsetSign,
-              () => {
-                resetLocalEdgeState();
-              },
-              releaseVel,
-            );
-          }
-          return;
+        if (dragKind === 'intra') {
+          paginator.cancelDrag();
         }
-      }
+        const neighbor = wantsNext ? this.nextUnit : wantsPrev ? this.prevUnit : null;
+        const otherNeighbor = wantsNext ? this.prevUnit : this.nextUnit;
+        if (otherNeighbor) {
+          otherNeighbor.iframe.style.visibility = 'hidden';
+          otherNeighbor.iframe.style.transform = '';
+          otherNeighbor.iframe.style.zIndex = '1';
+          this.setFrameDragging(otherNeighbor.iframe, false);
+        }
+        const clampedDx = neighbor ? Math.max(-Vw, Math.min(Vw, dx)) : dx * 0.22;
+        const offsetSign: -1 | 1 = dx < 0 ? 1 : -1;
 
-      if (isCancel) {
-        paginator.resumeSnap();
-        if (!touchEdgeLocked && !this.isEdgeAnimating()) {
-          resetLocalEdgeState();
+        if (shouldCommit && neighbor) {
+          const targetDx = dx < 0 ? -Vw : Vw;
+          this.animateEdgeTransition(
+            clampedDx,
+            targetDx,
+            neighbor,
+            offsetSign,
+            () => {
+              appliedEdgeTransformX = 0;
+              this.edgeAlreadySlid = true;
+              if (wantsNext) this.callbacks.onNextPage(releaseVel);
+              else this.callbacks.onPrevPage(releaseVel);
+            },
+            releaseVel,
+          );
+        } else if (shouldCommit && !neighbor && (wantsNext || wantsPrev)) {
+          // Smoothly rebound at book start/end (if `onPrevPage`/`onNextPage` loads an un-prewarmed
+          // chapter, `renderActive` cancels this rebound and plays `startPromoteSlide`).
+          this.animateEdgeTransition(
+            clampedDx,
+            0,
+            null,
+            offsetSign,
+            () => {
+              resetLocalEdgeState();
+            },
+            releaseVel,
+          );
+          if (wantsNext) this.callbacks.onNextPage(releaseVel);
+          else this.callbacks.onPrevPage(releaseVel);
+        } else {
+          this.animateEdgeTransition(
+            clampedDx,
+            0,
+            neighbor,
+            offsetSign,
+            () => {
+              resetLocalEdgeState();
+            },
+            releaseVel,
+          );
         }
         return;
       }
 
-      // Suppress tap/swipe fallback if native scroll-snap already moved the page
-      if (!this.isEink && Math.abs(htmlEl.scrollLeft - downScrollLeft) > 2) {
+      if (isCancel) {
+        paginator.cancelDrag();
+        if (!this.isEdgeAnimating()) {
+          resetLocalEdgeState();
+        }
         return;
       }
 
@@ -1905,11 +1635,8 @@ export class SectionFrameManager {
         return;
       }
 
-      // Horizontal swipe on release (`>= 40px` and `|dx| > 2*|dy|`, strictly E-Ink / discrete mode only;
-      // normal-mode touch swipes on multi-page units are owned by native scroll-snap + touch edge handler)
-      const allowDiscreteReleaseSwipe =
-        this.isEink || activePointerType === 'mouse' || paginator.getPageCount() <= 1;
-      if (allowDiscreteReleaseSwipe && Math.abs(dx) >= 40 && Math.abs(dx) > 2 * Math.abs(dy)) {
+      // Horizontal swipe on release (`>= 40px` and `|dx| > 2*|dy|`, e.g. E-Ink discrete mode or ultra-fast single-event touch)
+      if (Math.abs(dx) >= 40 && Math.abs(dx) > 2 * Math.abs(dy)) {
         const isRtl = sectionDoc.dir === 'rtl';
         if (dx < 0) {
           if (isRtl) this.callbacks.onPrevPage();
@@ -1973,12 +1700,19 @@ export class SectionFrameManager {
     const onSelectionChange = (): void => {
       const sel = getNonEmptySelection();
       if (!sel || sel.rangeCount === 0) {
-        htmlEl.removeAttribute('data-mb-selection-lock');
         this.callbacks.onSelectionChange(null);
         return;
       }
-      if (!this.isEink) {
-        htmlEl.setAttribute('data-mb-selection-lock', '1');
+      // If a native long-press selection begins while a pointer is held down, abort any
+      // in-progress page drag so extending the selection never turns pages underneath.
+      if (pointerActive) {
+        hadSelectionOnDown = true;
+        if (dragLocked) {
+          paginator.cancelDrag();
+          resetLocalEdgeState();
+          dragLocked = false;
+          dragKind = 'none';
+        }
       }
       const loc = paginator.locatorFromRange(sel.getRangeAt(0));
       if (!loc) {
@@ -1989,6 +1723,14 @@ export class SectionFrameManager {
         text: sel.toString(),
         locator: loc,
       });
+    };
+
+    const onHostVisibilityOrBlur = (): void => {
+      if (hostDoc.visibilityState === 'hidden' || !hostDoc.hasFocus?.()) {
+        if (pointerActive) {
+          abortActivePointerDrag();
+        }
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -2006,13 +1748,8 @@ export class SectionFrameManager {
       else this.callbacks.onPrevPage();
     };
 
+    const hostWin = hostDoc.defaultView;
     frameDoc.addEventListener('click', onClickCapture, true);
-    frameDoc.addEventListener('scroll', onFrameScroll, { passive: true });
-    frameDoc.addEventListener('scrollend', onFrameScrollEnd, { passive: true });
-    frameDoc.addEventListener('touchstart', onTouchStart, { passive: true });
-    frameDoc.addEventListener('touchmove', onTouchMove, { passive: true });
-    frameDoc.addEventListener('touchend', onTouchEnd, { passive: true });
-    frameDoc.addEventListener('touchcancel', onTouchCancel, { passive: true });
     frameDoc.addEventListener('pointerdown', onPointerDown);
     frameDoc.addEventListener('pointermove', onPointerMove);
     frameDoc.addEventListener('pointerup', onPointerUp);
@@ -2020,6 +1757,8 @@ export class SectionFrameManager {
     hostDoc.addEventListener('pointermove', onPointerMove);
     hostDoc.addEventListener('pointerup', onPointerUp);
     hostDoc.addEventListener('pointercancel', onPointerCancel);
+    hostDoc.addEventListener('visibilitychange', onHostVisibilityOrBlur);
+    hostWin?.addEventListener('blur', onHostVisibilityOrBlur);
     frameDoc.addEventListener('selectionchange', onSelectionChange);
     frameDoc.addEventListener('keydown', onKeyDown);
     frameDoc.addEventListener('wheel', onWheel, { passive: false });
@@ -2029,25 +1768,11 @@ export class SectionFrameManager {
         clearTimeout(relayoutDebounce);
         relayoutDebounce = null;
       }
-      if (scrollSettleTimer !== null) {
-        clearTimeout(scrollSettleTimer);
-        scrollSettleTimer = null;
-      }
-      if (touchEdgeRaf !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(touchEdgeRaf);
-        touchEdgeRaf = null;
-      }
       if (lastImageTap) {
         clearTimeout(lastImageTap.timer);
         lastImageTap = null;
       }
       frameDoc.removeEventListener('click', onClickCapture, true);
-      frameDoc.removeEventListener('scroll', onFrameScroll);
-      frameDoc.removeEventListener('scrollend', onFrameScrollEnd);
-      frameDoc.removeEventListener('touchstart', onTouchStart);
-      frameDoc.removeEventListener('touchmove', onTouchMove);
-      frameDoc.removeEventListener('touchend', onTouchEnd);
-      frameDoc.removeEventListener('touchcancel', onTouchCancel);
       frameDoc.removeEventListener('pointerdown', onPointerDown);
       frameDoc.removeEventListener('pointermove', onPointerMove);
       frameDoc.removeEventListener('pointerup', onPointerUp);
@@ -2055,6 +1780,8 @@ export class SectionFrameManager {
       hostDoc.removeEventListener('pointermove', onPointerMove);
       hostDoc.removeEventListener('pointerup', onPointerUp);
       hostDoc.removeEventListener('pointercancel', onPointerCancel);
+      hostDoc.removeEventListener('visibilitychange', onHostVisibilityOrBlur);
+      hostWin?.removeEventListener('blur', onHostVisibilityOrBlur);
       frameDoc.removeEventListener('selectionchange', onSelectionChange);
       frameDoc.removeEventListener('keydown', onKeyDown);
       frameDoc.removeEventListener('wheel', onWheel);
@@ -2065,6 +1792,7 @@ export class SectionFrameManager {
     this.disposed = true;
     this.generation += 1;
     this.edgeAlreadySlid = false;
+    this.stageEl.removeEventListener('pointerdown', this.onStagePointerDown);
     this.cancelEdgeTween();
     this.activeUnit?.dispose();
     this.activeUnit = null;

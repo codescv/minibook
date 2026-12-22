@@ -250,13 +250,17 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         chosenDoc = await sess.loadSection(targetSection, chosenUnitIdx);
       }
 
+      if (frameManagerRef.current !== mgr || sessionRef.current !== sess) {
+        return null;
+      }
+
       const curSettings = liveSettingsRef.current;
       const curEink = liveIsEinkRef.current;
       const w = stage.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 393) || 393;
       const h = stage.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 852) || 852;
       const { safeTop, safeBottom } = readSafeInsets(stage);
 
-      let filled: FilledFrameUnit;
+      let filled: FilledFrameUnit | null;
       try {
         filled = await mgr.renderActive({
           session: sess,
@@ -272,7 +276,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         mgr.resetEdgeTransforms();
         throw err;
       }
-      if (frameManagerRef.current !== mgr || sessionRef.current !== sess) {
+      if (!filled || frameManagerRef.current !== mgr || sessionRef.current !== sess) {
         return null;
       }
       recordSectionDocLength(sess, filled.sectionDoc);
@@ -409,36 +413,6 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     [bookId, schedulePositionSave, readAloud],
   );
 
-  const handleNativePageSettled = useCallback(
-    (settledPage: number): void => {
-      const sess = sessionRef.current;
-      const active = frameManagerRef.current?.getActive();
-      if (!sess || !active) return;
-
-      setSearchHighlight(null);
-      if (useRouteStore.getState().chromeOpen) {
-        useRouteStore.getState().setChromeOpen(false);
-      }
-
-      const startLoc = active.paginator.firstVisibleLocator(settledPage);
-      readingAnchorRef.current = startLoc;
-      pendingAnchorRef.current = null;
-      setPageIndex(settledPage);
-      schedulePositionSave(sess, active, startLoc);
-
-      const ra = useReadAloudStore.getState();
-      if (ra.active && ra.bookId === bookId) {
-        const total = active.paginator.getPageCount();
-        const endOffset =
-          settledPage + 1 < total
-            ? active.paginator.firstVisibleLocator(settledPage + 1).offset
-            : active.sectionDoc.unit.end;
-        readAloud.notifyManualPageTurn(startLoc, endOffset);
-      }
-    },
-    [bookId, schedulePositionSave, readAloud],
-  );
-
   const turnPage = useCallback(
     (delta: -1 | 1, manual = true, velocityPxPerMs?: number): void => {
       const sess = sessionRef.current;
@@ -455,6 +429,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         const total = active.paginator.getPageCount();
 
         const commitIntraPage = (targetPage: number): void => {
+          // Settle any prior in-flight turn BEFORE writing the next page's anchor/state so
+          // the previous turn's `onSettled` never clobbers `readingAnchorRef`/`pendingAnchorRef`.
+          active.paginator.settlePendingTransition();
           frameManagerRef.current?.resetEdgeTransforms();
           const cachedLoc = active.paginator.peekCachedFirstVisibleLocator(targetPage);
           if (cachedLoc) {
@@ -578,7 +555,6 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   const gestureHandlersRef = useRef({
     onPrev: (_vel?: number) => {},
     onNext: (_vel?: number) => {},
-    onNativePageSettled: (_page: number) => {},
     onToggleChrome: () => {},
     onInternalLink: (_dest: string) => {},
     onExternalLink: (_url: string) => {},
@@ -588,7 +564,6 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   gestureHandlersRef.current = {
     onPrev: (vel?: number) => turnPage(-1, true, vel),
     onNext: (vel?: number) => turnPage(1, true, vel),
-    onNativePageSettled: (p: number) => handleNativePageSettled(p),
     onToggleChrome: () => {
       const route = useRouteStore.getState();
       if (route.activeSheet !== null) {
@@ -656,7 +631,6 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     const mgr = new SectionFrameManager(stage, {
       onPrevPage: (vel) => gestureHandlersRef.current.onPrev(vel),
       onNextPage: (vel) => gestureHandlersRef.current.onNext(vel),
-      onNativePageSettled: (p) => gestureHandlersRef.current.onNativePageSettled(p),
       onToggleChrome: () => gestureHandlersRef.current.onToggleChrome(),
       onInternalLink: (tDest) => gestureHandlersRef.current.onInternalLink(tDest),
       onExternalLink: (url) => gestureHandlersRef.current.onExternalLink(url),

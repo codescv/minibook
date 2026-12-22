@@ -291,8 +291,8 @@ describe('[P1-F1] Char-Based Section Fraction & Go-to-% Share Resolution', () =>
   });
 });
 
-describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No-Op Guards', () => {
-  it('emits scroll-snap stylesheet rules in normal mode and strict overflow:hidden in E-Ink mode', () => {
+describe('[v0.2.12] Unified Zero-Snap Paging (ARCHITECTURE.md §6.3), Paginator Caching & Highlighter No-Op Guards', () => {
+  it('enforces overflow:hidden + descendant touch-action:none + no-user-drag without CSS scroll-snap in both normal and E-Ink modes', () => {
     const geom = computePaginationGeometry({
       frameWidth: 393,
       frameHeight: 852,
@@ -308,11 +308,14 @@ describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No
       geom,
       bookLang: 'zh-Hans',
     });
-    expect(normalCss).toContain('overflow-x: auto !important;');
-    expect(normalCss).toContain('scroll-snap-type: x mandatory;');
-    expect(normalCss).toContain('touch-action: pan-x;');
-    expect(normalCss).toContain('html[data-mb-snap-paused="1"]');
-    expect(normalCss).toContain('html[data-mb-single-page="1"]');
+    expect(normalCss).toContain('overflow: hidden !important;');
+    expect(normalCss).toContain('html, body, body *');
+    expect(normalCss).toContain('touch-action: none !important;');
+    expect(normalCss).toContain('-webkit-overflow-scrolling: auto !important;');
+    expect(normalCss).toContain('overflow: visible !important;');
+    expect(normalCss).toContain('-webkit-user-drag: none;');
+    expect(normalCss).not.toContain('scroll-snap-type');
+    expect(normalCss).not.toContain('overflow-x: auto');
 
     const einkCss = buildFrameUserStylesheet({
       settings: DEFAULT_APP_SETTINGS,
@@ -321,12 +324,13 @@ describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No
       bookLang: 'zh-Hans',
     });
     expect(einkCss).toContain('overflow: hidden !important;');
-    expect(einkCss).toContain('touch-action: none;');
-    expect(einkCss).not.toContain('scroll-snap-type: x mandatory;');
+    expect(einkCss).toContain('touch-action: none !important;');
+    expect(einkCss).not.toContain('scroll-snap-type');
   });
 
-  it('builds per-page snap stops in normal mode, caches firstVisibleLocator, and tracks boundary overscroll', () => {
-    const doc = document.implementation.createHTMLDocument('snap-test');
+  it('drives intra-chapter drags & Hermite tweens via html.scrollLeft without body transforms, settles interrupted turns, and caches firstVisibleLocator', () => {
+    vi.useFakeTimers();
+    const doc = document.implementation.createHTMLDocument('scroll-turn-test');
     const text = 'A'.repeat(200) + 'B'.repeat(200) + 'C'.repeat(200);
     doc.body.innerHTML = `<p>${text}</p>`;
     const tm = new TextMap(doc.body, text);
@@ -404,10 +408,7 @@ describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No
       });
 
       expect(pag.getPageCount()).toBe(3);
-      const track = doc.getElementById('mb-snap-track');
-      expect(track).not.toBeNull();
-      expect(track!.children).toHaveLength(3);
-      expect(doc.documentElement.hasAttribute('data-mb-single-page')).toBe(false);
+      expect(doc.getElementById('mb-snap-track')).toBeNull();
 
       // Page 0 is O(1) without touching DOM rects
       rangeRectCalls = 0;
@@ -423,27 +424,57 @@ describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No
       expect(pag.firstVisibleLocator(1)).toEqual({ section: 0, offset: 200 });
       expect(rangeRectCalls).toBe(afterFirst);
 
-      // Native scroll sync + boundary overscroll detection (including negative LTR overscroll clamping to page 0!)
-      doc.documentElement.scrollLeft = geom.Vw * 2;
-      expect(pag.syncPageFromScroll()).toEqual({ page: 2, changed: true });
-      expect(pag.getBoundaryOverscroll()).toBe(0);
-      doc.documentElement.scrollLeft = geom.Vw * 2 + 42;
-      expect(pag.getBoundaryOverscroll()).toBe(42);
-      doc.documentElement.scrollLeft = -210;
-      expect(pag.getBoundaryOverscroll()).toBe(-210);
-      expect(pag.syncPageFromScroll()).toEqual({ page: 0, changed: true });
+      // Live drag updates `html.scrollLeft` directly (never mutating `body.style.transform`) and clamps at Page 0
+      pag.setDragOffset(80);
+      expect(doc.documentElement.scrollLeft).toBe(0);
+      expect(doc.body.style.transform).toBe('');
+      pag.setDragOffset(-72);
+      expect(doc.documentElement.scrollLeft).toBe(72);
+      expect(doc.body.style.transform).toBe('');
 
-      // Switching to E-Ink removes snap track & clears caches
+      // Animated turn to Page 1 runs velocity-matched Hermite tween and settles synchronously on interruption
+      let settledCount = 0;
+      pag.goToPage(1, {
+        animate: true,
+        isEink: false,
+        velocityPxPerMs: -0.6,
+        onSettled: () => {
+          settledCount += 1;
+        },
+      });
+      expect(pag.isTransitioning()).toBe(true);
+      expect(doc.body.style.transform).toBe('');
+
+      pag.settlePendingTransition();
+      expect(pag.isTransitioning()).toBe(false);
+      expect(settledCount).toBe(1);
+      expect(doc.documentElement.scrollLeft).toBe(geom.Vw);
+
+      // Cancelled short drag springs back cleanly to Page 1
+      pag.setDragOffset(-24);
+      expect(doc.documentElement.scrollLeft).toBe(geom.Vw + 24);
+      pag.goToPage(1, { animate: true, isEink: false });
+      expect(pag.isTransitioning()).toBe(true);
+      vi.advanceTimersByTime(300);
+      expect(pag.isTransitioning()).toBe(false);
+      expect(doc.documentElement.scrollLeft).toBe(geom.Vw);
+
+      // E-Ink mode applies instant `scrollLeft` with zero tween or transform
       pag.updateGeometry(geom, true);
-      expect(doc.getElementById('mb-snap-track')).toBeNull();
       expect(pag.peekCachedFirstVisibleLocator(1)).toBeNull();
+      pag.goToPage(2, { animate: true, isEink: true });
+      expect(pag.isTransitioning()).toBe(false);
+      expect(doc.body.style.transform).toBe('');
+      expect(doc.documentElement.scrollLeft).toBe(geom.Vw * 2);
+      pag.destroy();
     } finally {
+      vi.useRealTimers();
       HTMLElement.prototype.getBoundingClientRect = origGetRect;
       rangeProto.getClientRects = origRangeRects;
     }
   });
 
-  it('aligns RTL snap track to right:0 and never poisons firstLocatorCache on trailing blank/image pages', () => {
+  it('handles RTL scrollLeft drag/turn direction and never poisons firstLocatorCache on trailing blank/image pages', () => {
     const doc = document.implementation.createHTMLDocument('rtl-blank-test');
     const text = 'A'.repeat(200) + 'B'.repeat(200);
     doc.body.innerHTML = `<p>${text}</p>`;
@@ -524,6 +555,14 @@ describe('[v0.2.11] Native 120Hz Scroll-Snap, Paginator Caching & Highlighter No
       expect(pag.firstVisibleLocator(2)).toEqual({ section: 0, offset: text.length - 1 });
       // Earlier page 1 still resolves cleanly to 200!
       expect(pag.firstVisibleLocator(1)).toEqual({ section: 0, offset: 200 });
+
+      // RTL drag right (+60px) reveals Page 1 without mutating `body.style.transform`, and `goToPage(1)` lands on Page 1
+      pag.setDragOffset(60);
+      expect(Math.abs(doc.documentElement.scrollLeft)).toBe(60);
+      expect(doc.body.style.transform).toBe('');
+      pag.goToPage(1, { animate: false, isEink: false });
+      expect(Math.abs(doc.documentElement.scrollLeft)).toBe(geom.Vw);
+      pag.destroy();
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origGetRect;
       rangeProto.getClientRects = origRangeRects;

@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { startServer } from './start.js';
 
-export const MINIBOOK_VERSION = '0.2.11';
+export const MINIBOOK_VERSION = '0.2.12';
 
 export interface ParsedCliArgs {
   readonly port: number;

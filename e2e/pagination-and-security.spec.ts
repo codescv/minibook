@@ -623,7 +623,7 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
     await expect(page.getByRole('dialog', { name: 'Voice and speed' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Stop Read Aloud' }).click();
 
-    // Drag left by 120px and hold BEFORE mouse.up -> verify scrollLeft == 120 (both Page 0 and Page 1 visible simultaneously!)
+    // Drag left by 120px and hold BEFORE mouse.up -> verify scrollLeft advances 1:1 with zero body transform (ARCHITECTURE.md §6.3)
     await page.mouse.move(300, 420);
     await page.mouse.down();
     await page.mouse.move(280, 420);
@@ -636,14 +636,16 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
       const fDoc = f.contentDocument!;
       const Vw = parseFloat(f.style.width);
       return {
+        bodyTransform: fDoc.body.style.transform,
         scrollLeft: fDoc.documentElement.scrollLeft,
         Vw,
       };
     });
+    expect(midIntraDrag.bodyTransform).toBe('');
     expect(midIntraDrag.scrollLeft).toBeGreaterThanOrEqual(100);
     expect(midIntraDrag.scrollLeft).toBeLessThan(midIntraDrag.Vw);
 
-    // Release finger -> commits turn and settles smoothly to Page 1 (scrollLeft === Vw)
+    // Release finger -> commits turn smoothly via Hermite tween and settles to Page 1 (scrollLeft === Vw)
     await page.mouse.up();
     await expect
       .poll(async () =>
@@ -651,12 +653,15 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
           const f = document.querySelector<HTMLIFrameElement>(
             'iframe.mb-reader-frame[data-frame-role="active"]',
           )!;
-          return f.contentDocument!.documentElement.scrollLeft;
+          return {
+            scrollLeft: f.contentDocument!.documentElement.scrollLeft,
+            transform: f.contentDocument!.body.style.transform,
+          };
         }),
       )
-      .toBe(midIntraDrag.Vw);
+      .toEqual({ scrollLeft: midIntraDrag.Vw, transform: '' });
 
-    // Cancelled short drag (-30px) shifts mid-gesture and springs back to Page 1 on release without turning to Page 2
+    // Cancelled tiny drag (-30px -> -22px after 8px deadzone) shifts mid-gesture and springs back to Page 1 on release without turning to Page 2
     await page.mouse.move(250, 420);
     await page.mouse.down();
     await page.mouse.move(220, 420, { steps: 4 });
@@ -675,10 +680,13 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
           const f = document.querySelector<HTMLIFrameElement>(
             'iframe.mb-reader-frame[data-frame-role="active"]',
           )!;
-          return f.contentDocument!.documentElement.scrollLeft;
+          return {
+            scrollLeft: f.contentDocument!.documentElement.scrollLeft,
+            transform: f.contentDocument!.body.style.transform,
+          };
         }),
       )
-      .toBe(midIntraDrag.Vw);
+      .toEqual({ scrollLeft: midIntraDrag.Vw, transform: '' });
 
     // 3. Cross-chapter edge drag on `b_dickens`: pre-warmed next neighbor slides into view mid-gesture and stays populated!
     await page.goto('/?book=b_dickens&theme=paper');
@@ -786,7 +794,7 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
     await expect(page.locator('.mb-tts-bar')).toHaveCount(0);
   });
 
-  test('[v0.2.11] enables native 120Hz CSS scroll-snap in normal mode, syncs native scroll settles, hides covered Library GPU layer, and keeps E-Ink zero-scroll', async ({
+  test('[v0.2.12] commits short left swipes, diagonal thumb arcs, rapid consecutive swipes, and touch boundary turns with unified zero-snap Hermite paging and GPU chapter transitions', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 393, height: 852 });
@@ -804,36 +812,33 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
       )
       .toBe(true);
 
-    // 1. Normal mode: native scroll-snap + per-page snap stops + strict iframe containment
-    const snapCheck = await page.evaluate(() => {
+    // 1. Normal mode: strict overflow:hidden + touch-action:none + ZERO scroll-snap (prevents iOS 50% snap-back & WKChildScrollView lockups)
+    const styleCheck = await page.evaluate(() => {
       const f = document.querySelector<HTMLIFrameElement>(
         'iframe.mb-reader-frame[data-frame-role="active"]',
       )!;
       const fDoc = f.contentDocument!;
-      const cs = fDoc.defaultView!.getComputedStyle(fDoc.documentElement);
-      const track = fDoc.getElementById('mb-snap-track');
-      const firstStop = track?.firstElementChild as HTMLElement | null;
-      const stopCs = firstStop ? fDoc.defaultView!.getComputedStyle(firstStop) : null;
+      const htmlCs = fDoc.defaultView!.getComputedStyle(fDoc.documentElement);
+      const bodyCs = fDoc.defaultView!.getComputedStyle(fDoc.body);
       const frameCs = window.getComputedStyle(f);
       return {
-        overflowX: cs.overflowX,
-        scrollSnapType: cs.scrollSnapType,
-        touchAction: cs.touchAction,
-        stopCount: track?.children.length ?? 0,
-        stopAlign: stopCs?.scrollSnapAlign ?? '',
-        stopStop: stopCs?.scrollSnapStop ?? '',
+        overflowX: htmlCs.overflowX,
+        scrollSnapType: htmlCs.scrollSnapType,
+        touchAction: htmlCs.touchAction,
+        bodyOverflowX: bodyCs.overflowX,
+        bodyTouchAction: bodyCs.touchAction,
+        hasSnapTrack: fDoc.getElementById('mb-snap-track') !== null,
         frameContain: frameCs.contain,
         Vw: parseFloat(f.style.width),
       };
     });
-    expect(snapCheck.overflowX).toBe('auto');
-    expect(snapCheck.scrollSnapType).toContain('x');
-    expect(snapCheck.scrollSnapType).toContain('mandatory');
-    expect(snapCheck.touchAction).toBe('pan-x');
-    expect(snapCheck.stopCount).toBeGreaterThan(2);
-    expect(snapCheck.stopAlign).toContain('start');
-    expect(snapCheck.stopStop).toBe('always');
-    expect(snapCheck.frameContain).toContain('strict');
+    expect(styleCheck.overflowX).toBe('hidden');
+    expect(styleCheck.scrollSnapType).toBe('none');
+    expect(styleCheck.touchAction).toBe('none');
+    expect(styleCheck.bodyOverflowX).toBe('visible');
+    expect(styleCheck.bodyTouchAction).toBe('none');
+    expect(styleCheck.hasSnapTrack).toBe(false);
+    expect(styleCheck.frameContain).toContain('strict');
 
     // 2. Covered Library layer drops out of live GPU compositing once Reader transition settles
     await expect
@@ -845,23 +850,188 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
       )
       .toEqual({ hidden: 'true', vis: 'hidden' });
 
-    // 3. Native compositor horizontal scroll settles via onNativePageSettled and updates caption
-    const captionBefore = (await page.locator('.mb-page-caption').textContent())?.trim() ?? '';
-    await page.evaluate((vw) => {
+    // 3. Short slow left swipe (`-68px` total -> `-60px` after deadzone, ~15% of screen!) commits cleanly to Page 1 instead of bouncing back!
+    await page.mouse.move(260, 420);
+    await page.mouse.down();
+    await page.mouse.move(192, 420, { steps: 6 });
+    await page.mouse.up();
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          )!;
+          return {
+            sl: f.contentDocument!.documentElement.scrollLeft,
+            tr: f.contentDocument!.body.style.transform,
+          };
+        }),
+      )
+      .toEqual({ sl: styleCheck.Vw, tr: '' });
+
+    // 4. Natural diagonal thumb arc (`dx = -76px, dy = -56px`, ~36 deg) locks and commits cleanly to Page 2!
+    await page.mouse.move(280, 500);
+    await page.mouse.down();
+    await page.mouse.move(204, 444, { steps: 6 });
+    await page.mouse.up();
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          )!;
+          return {
+            sl: f.contentDocument!.documentElement.scrollLeft,
+            tr: f.contentDocument!.body.style.transform,
+          };
+        }),
+      )
+      .toEqual({ sl: styleCheck.Vw * 2, tr: '' });
+
+    // 5. Rapid consecutive touch-type pointer swipes (interrupting in-flight transition) advance cleanly across 3 pages!
+    await page.evaluate(() => {
       const f = document.querySelector<HTMLIFrameElement>(
         'iframe.mb-reader-frame[data-frame-role="active"]',
       )!;
       const fDoc = f.contentDocument!;
-      fDoc.documentElement.scrollLeft = vw;
-      fDoc.dispatchEvent(new Event('scroll'));
-      fDoc.dispatchEvent(new Event('scrollend'));
-    }, snapCheck.Vw);
+      const dispatchTouchSwipe = (pid: number) => {
+        fDoc.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 300,
+            clientY: 420,
+          }),
+        );
+        fDoc.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 220,
+            clientY: 420,
+          }),
+        );
+        fDoc.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 210,
+            clientY: 420,
+          }),
+        );
+      };
+      dispatchTouchSwipe(11);
+      dispatchTouchSwipe(12);
+      dispatchTouchSwipe(13);
+    });
 
     await expect
-      .poll(async () => ((await page.locator('.mb-page-caption').textContent()) ?? '').trim())
-      .not.toBe(captionBefore);
+      .poll(async () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          )!;
+          return {
+            sl: f.contentDocument!.documentElement.scrollLeft,
+            tr: f.contentDocument!.body.style.transform,
+          };
+        }),
+      )
+      .toEqual({ sl: styleCheck.Vw * 5, tr: '' });
 
-    // 4. E-Ink mode keeps strict overflow:hidden + touch-action:none + zero snap markers
+    // 6. Multi-page chapter boundary via touch pointer events turns cleanly to next chapter (never locked up!)
+    await page.goto('/?book=b_dickens&theme=paper');
+    await page.waitForSelector('iframe.mb-reader-frame[data-frame-role="active"]');
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const nextFrame = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="next"]',
+          );
+          return Boolean(nextFrame?.contentDocument?.body?.textContent?.trim().length);
+        }),
+      )
+      .toBe(true);
+
+    const sec0Pages = await page.evaluate(() => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      const Vw = parseFloat(f.style.width);
+      return Math.max(1, Math.round(f.contentDocument!.documentElement.scrollWidth / Vw));
+    });
+    for (let i = 1; i < sec0Pages; i++) {
+      await page.keyboard.press('ArrowRight');
+      await page.waitForTimeout(260);
+    }
+
+    const chapter1Snippet = await page.evaluate(() => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      return f.contentDocument!.body.textContent?.slice(0, 60) ?? '';
+    });
+
+    // Touch-type short left swipe (`-75px` stationary, dispatched on host document after iframe shifts) on the last page of Chapter 1 -> promotes Chapter 2!
+    await page.evaluate(() => {
+      const f = document.querySelector<HTMLIFrameElement>(
+        'iframe.mb-reader-frame[data-frame-role="active"]',
+      )!;
+      const fDoc = f.contentDocument!;
+      const rect = f.getBoundingClientRect();
+      fDoc.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          pointerId: 21,
+          pointerType: 'touch',
+          isPrimary: true,
+          view: fDoc.defaultView,
+          clientX: 280 - rect.left,
+          clientY: 420 - rect.top,
+        }),
+      );
+      document.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 21,
+          pointerType: 'touch',
+          isPrimary: true,
+          view: window,
+          clientX: 205,
+          clientY: 420,
+        }),
+      );
+      document.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          pointerId: 21,
+          pointerType: 'touch',
+          isPrimary: true,
+          view: window,
+          clientX: 205,
+          clientY: 420,
+        }),
+      );
+    });
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          )!;
+          return f.contentDocument!.body.textContent?.slice(0, 60) ?? '';
+        }),
+      )
+      .not.toBe(chapter1Snippet);
+
+    // 7. E-Ink mode keeps strict overflow:hidden + touch-action:none + zero snap markers
     await page.goto('/?book=b_long40k&eink=on');
     await page.waitForSelector('iframe.mb-reader-frame[data-frame-role="active"]');
     const einkCheck = await page.evaluate(() => {

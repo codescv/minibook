@@ -1,4 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
+
+const APP_VERSION = (
+  JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
 
 test.describe('MiniBook Agent Feedback Sheet (Normal & E-Ink)', () => {
   test('saves email, previews minibook subject, dispatches native feedback with 10m logs, and falls back to mailto when logs OFF', async ({
@@ -25,7 +33,7 @@ test.describe('MiniBook Agent Feedback Sheet (Normal & E-Ink)', () => {
     await page.getByTestId('agent-feedback-summary-input').fill('Playwright E2E check');
     await page.getByTestId('agent-feedback-details-input').fill('Pagination looks crisp');
     await expect(page.getByTestId('agent-feedback-subject-preview')).toContainText(
-      'minibook: [v0.2.9] Playwright E2E check',
+      `minibook: [v${APP_VERSION}] Playwright E2E check`,
     );
 
     // Trigger console.warn to populate web diag ring buffer, then send
@@ -55,7 +63,7 @@ test.describe('MiniBook Agent Feedback Sheet (Normal & E-Ink)', () => {
     );
     expect(reqs).toHaveLength(1);
     expect(reqs[0]?.email).toBe('agent@example.com');
-    expect(reqs[0]?.subject).toBe('minibook: [v0.2.9] Playwright E2E check');
+    expect(reqs[0]?.subject).toBe(`minibook: [v${APP_VERSION}] Playwright E2E check`);
     expect(reqs[0]?.includeLogs).toBe(true);
     expect(reqs[0]?.webLogText).toContain('e2e-diag-probe password=<redacted>');
     expect(reqs[0]?.webLogText).not.toContain('secretPassword123');
