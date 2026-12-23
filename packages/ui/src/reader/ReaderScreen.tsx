@@ -111,6 +111,12 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   const pendingAnchorRef = useRef<{ unit: FilledFrameUnit; page: number } | null>(null);
   const prerenderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const relayoutFnRef = useRef<() => void>(() => {});
+  const loadSeqRef = useRef<number>(0);
+  const navCursorRef = useRef<{
+    sectionIndex: number;
+    unitIndex: number;
+    inFlight: boolean;
+  }>({ sectionIndex: 0, unitIndex: 0, inFlight: false });
   const liveSettingsRef = useRef(settings);
   liveSettingsRef.current = settings;
   const liveIsEinkRef = useRef(isEink);
@@ -201,58 +207,101 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const mgr = frameManagerRef.current;
       if (!stage || !mgr) return null;
 
+      const seq = ++loadSeqRef.current;
+      navCursorRef.current = {
+        sectionIndex: targetSection,
+        unitIndex: options?.targetUnitIndex ?? 0,
+        inFlight: true,
+      };
+
       if (prerenderTimerRef.current) {
         clearTimeout(prerenderTimerRef.current);
         prerenderTimerRef.current = null;
       }
       pendingAnchorRef.current = null;
 
+      const reconcileCursorToActive = (): void => {
+        const curActive = frameManagerRef.current?.getActive();
+        const curUnits = curActive?.sectionDoc.units;
+        const activeUnitIdx = curActive
+          ? Math.max(
+              0,
+              curUnits?.findIndex((u) => u.start === curActive.sectionDoc.unit.start) ?? 0,
+            )
+          : 0;
+        navCursorRef.current = {
+          sectionIndex: curActive?.sectionDoc.index ?? 0,
+          unitIndex: activeUnitIdx,
+          inFlight: false,
+        };
+      };
+
+      const isStaleLoad = (): boolean =>
+        seq !== loadSeqRef.current ||
+        frameManagerRef.current !== mgr ||
+        sessionRef.current !== sess;
+
       let chosenDoc: SectionDoc;
       let chosenUnitIdx = options?.targetUnitIndex ?? 0;
-      const prewarmed = mgr.findPrewarmedDoc(targetSection, {
-        ...(options?.targetUnitIndex !== undefined
-          ? { targetUnitIndex: options.targetUnitIndex }
-          : {}),
-        ...(options?.targetOffset !== undefined ? { targetOffset: options.targetOffset } : {}),
-        ...(options?.targetEndOfSection !== undefined
-          ? { targetEndOfSection: options.targetEndOfSection }
-          : {}),
-      });
+      try {
+        const prewarmed = mgr.findPrewarmedDoc(targetSection, {
+          ...(options?.targetUnitIndex !== undefined
+            ? { targetUnitIndex: options.targetUnitIndex }
+            : {}),
+          ...(options?.targetOffset !== undefined ? { targetOffset: options.targetOffset } : {}),
+          ...(options?.targetEndOfSection !== undefined
+            ? { targetEndOfSection: options.targetEndOfSection }
+            : {}),
+        });
 
-      if (prewarmed) {
-        chosenDoc = prewarmed;
-        if (options?.targetUnitIndex !== undefined) {
-          chosenUnitIdx = options.targetUnitIndex;
-        } else if (options?.targetEndOfSection && prewarmed.units && prewarmed.units.length > 0) {
-          chosenUnitIdx = Math.max(0, prewarmed.units.length - 1);
-        } else if (prewarmed.units && prewarmed.units.length > 0) {
-          const matchedIdx = prewarmed.units.findIndex(
-            (u) => u.start === prewarmed.unit.start && u.end === prewarmed.unit.end,
-          );
-          if (matchedIdx >= 0) chosenUnitIdx = matchedIdx;
-        }
-      } else if (
-        sess.loadSectionUnits &&
-        options?.targetUnitIndex === undefined &&
-        (options?.targetOffset !== undefined || options?.targetEndOfSection)
-      ) {
-        const allUnits = await sess.loadSectionUnits(targetSection);
-        if (options.targetEndOfSection) {
-          chosenUnitIdx = Math.max(0, allUnits.length - 1);
-          chosenDoc = allUnits[chosenUnitIdx]!;
+        if (prewarmed) {
+          chosenDoc = prewarmed;
+          if (options?.targetUnitIndex !== undefined) {
+            chosenUnitIdx = options.targetUnitIndex;
+          } else if (options?.targetEndOfSection && prewarmed.units && prewarmed.units.length > 0) {
+            chosenUnitIdx = Math.max(0, prewarmed.units.length - 1);
+          } else if (prewarmed.units && prewarmed.units.length > 0) {
+            const matchedIdx = prewarmed.units.findIndex(
+              (u) => u.start === prewarmed.unit.start && u.end === prewarmed.unit.end,
+            );
+            if (matchedIdx >= 0) chosenUnitIdx = matchedIdx;
+          }
+        } else if (
+          sess.loadSectionUnits &&
+          options?.targetUnitIndex === undefined &&
+          (options?.targetOffset !== undefined || options?.targetEndOfSection)
+        ) {
+          const allUnits = await sess.loadSectionUnits(targetSection);
+          if (isStaleLoad()) return null;
+          if (options.targetEndOfSection) {
+            chosenUnitIdx = Math.max(0, allUnits.length - 1);
+            chosenDoc = allUnits[chosenUnitIdx]!;
+          } else {
+            const off = options.targetOffset ?? 0;
+            const foundIdx = allUnits.findIndex((u) => off >= u.unit.start && off < u.unit.end);
+            chosenUnitIdx = foundIdx >= 0 ? foundIdx : Math.max(0, allUnits.length - 1);
+            chosenDoc = allUnits[chosenUnitIdx]!;
+          }
         } else {
-          const off = options.targetOffset ?? 0;
-          const foundIdx = allUnits.findIndex((u) => off >= u.unit.start && off < u.unit.end);
-          chosenUnitIdx = foundIdx >= 0 ? foundIdx : Math.max(0, allUnits.length - 1);
-          chosenDoc = allUnits[chosenUnitIdx]!;
+          chosenDoc = await sess.loadSection(targetSection, chosenUnitIdx);
+          if (isStaleLoad()) return null;
         }
-      } else {
-        chosenDoc = await sess.loadSection(targetSection, chosenUnitIdx);
+      } catch (err) {
+        if (seq === loadSeqRef.current) {
+          reconcileCursorToActive();
+        }
+        throw err;
       }
 
-      if (frameManagerRef.current !== mgr || sessionRef.current !== sess) {
+      if (isStaleLoad()) {
         return null;
       }
+
+      navCursorRef.current = {
+        sectionIndex: targetSection,
+        unitIndex: chosenUnitIdx,
+        inFlight: true,
+      };
 
       const curSettings = liveSettingsRef.current;
       const curEink = liveIsEinkRef.current;
@@ -273,10 +322,16 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
           safeBottom,
         });
       } catch (err) {
-        mgr.resetEdgeTransforms();
+        if (seq === loadSeqRef.current) {
+          mgr.resetEdgeTransforms();
+          reconcileCursorToActive();
+        }
         throw err;
       }
-      if (!filled || frameManagerRef.current !== mgr || sessionRef.current !== sess) {
+      if (!filled || isStaleLoad()) {
+        if (seq === loadSeqRef.current) {
+          reconcileCursorToActive();
+        }
         return null;
       }
       recordSectionDocLength(sess, filled.sectionDoc);
@@ -298,6 +353,11 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             : filled.paginator.firstVisibleLocator(destPage);
       }
 
+      navCursorRef.current = {
+        sectionIndex: targetSection,
+        unitIndex: chosenUnitIdx,
+        inFlight: false,
+      };
       setSectionIndex(targetSection);
       setUnitIndex(chosenUnitIdx);
       setPageIndex(destPage);
@@ -321,7 +381,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       // Always read live settings/dimensions/insets at execution time to avoid stale closures.
       const scheduleNeighbors = (): void => {
         const liveStage = stageRef.current;
-        if (!liveStage || frameManagerRef.current !== mgr || sessionRef.current !== sess) return;
+        if (!liveStage || isStaleLoad()) return;
         const liveSettings = liveSettingsRef.current;
         const liveEink = liveIsEinkRef.current;
         const liveW =
@@ -422,50 +482,111 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       setSearchHighlight(null);
 
       const performSwap = async (): Promise<void> => {
+        const liveActive = frameManagerRef.current?.getActive();
+        if (!liveActive || sessionRef.current !== sess) return;
         if (manual && useRouteStore.getState().chromeOpen) {
           useRouteStore.getState().setChromeOpen(false);
         }
-        const curPage = active.paginator.getCurrentPage();
-        const total = active.paginator.getPageCount();
+
+        const cursor = navCursorRef.current;
+        if (cursor.inFlight) {
+          // A chapter/unit transition is already in flight: step directly from the pending target
+          // instead of re-reading stale React state (`sectionIndex`/`unitIndex`) or the old `active` frame.
+          if (delta > 0) {
+            const curDocUnits =
+              cursor.sectionIndex === liveActive.sectionDoc.index
+                ? liveActive.sectionDoc.units?.length ?? 1
+                : 1;
+            if (cursor.unitIndex + 1 < curDocUnits) {
+              await loadAndShowUnit(sess, cursor.sectionIndex, {
+                targetUnitIndex: cursor.unitIndex + 1,
+                notifySpeechFollow: manual,
+              });
+              return;
+            }
+            const nextLinear = sess.spine.find((s) => s.index > cursor.sectionIndex && s.linear);
+            if (nextLinear) {
+              await loadAndShowUnit(sess, nextLinear.index, {
+                targetOffset: 0,
+                notifySpeechFollow: manual,
+              });
+              return;
+            }
+            setFinishedScreen(true);
+            void host.library.setFinished(bookId, true).catch(() => {});
+            return;
+          }
+          if (finishedScreen) {
+            setFinishedScreen(false);
+            return;
+          }
+          if (cursor.unitIndex > 0) {
+            await loadAndShowUnit(sess, cursor.sectionIndex, {
+              targetUnitIndex: cursor.unitIndex - 1,
+              targetEndOfSection: true,
+              notifySpeechFollow: manual,
+            });
+            return;
+          }
+          const prevLinear = [...sess.spine]
+            .reverse()
+            .find((s) => s.index < cursor.sectionIndex && s.linear);
+          if (prevLinear) {
+            await loadAndShowUnit(sess, prevLinear.index, {
+              targetEndOfSection: true,
+              notifySpeechFollow: manual,
+            });
+          }
+          return;
+        }
+
+        const curSectionIdx = liveActive.sectionDoc.index;
+        const activeUnits = liveActive.sectionDoc.units;
+        const matchedActiveUnitIdx = activeUnits
+          ? activeUnits.findIndex((u) => u.start === liveActive.sectionDoc.unit.start)
+          : -1;
+        const curUnitIdx = matchedActiveUnitIdx >= 0 ? matchedActiveUnitIdx : cursor.unitIndex;
+        const curPage = liveActive.paginator.getCurrentPage();
+        const total = liveActive.paginator.getPageCount();
 
         const commitIntraPage = (targetPage: number): void => {
           // Settle any prior in-flight turn BEFORE writing the next page's anchor/state so
           // the previous turn's `onSettled` never clobbers `readingAnchorRef`/`pendingAnchorRef`.
-          active.paginator.settlePendingTransition();
+          liveActive.paginator.settlePendingTransition();
           frameManagerRef.current?.resetEdgeTransforms();
-          const cachedLoc = active.paginator.peekCachedFirstVisibleLocator(targetPage);
+          const cachedLoc = liveActive.paginator.peekCachedFirstVisibleLocator(targetPage);
           if (cachedLoc) {
             readingAnchorRef.current = cachedLoc;
             pendingAnchorRef.current = null;
           } else {
-            pendingAnchorRef.current = { unit: active, page: targetPage };
+            pendingAnchorRef.current = { unit: liveActive, page: targetPage };
           }
           setPageIndex(targetPage);
 
           const onSettled = (): void => {
-            if (frameManagerRef.current?.getActive() !== active) return;
-            if (active.paginator.getCurrentPage() !== targetPage) return;
-            const startLoc = active.paginator.firstVisibleLocator(targetPage);
+            if (frameManagerRef.current?.getActive() !== liveActive) return;
+            if (liveActive.paginator.getCurrentPage() !== targetPage) return;
+            const startLoc = liveActive.paginator.firstVisibleLocator(targetPage);
             const hadPending = pendingAnchorRef.current !== null;
             readingAnchorRef.current = startLoc;
             pendingAnchorRef.current = null;
             if (hadPending && (useRouteStore.getState().chromeOpen || liveSettingsRef.current.captionMode === 'percent')) {
               setAnchorVersion((v) => v + 1);
             }
-            schedulePositionSave(sess, active, startLoc);
+            schedulePositionSave(sess, liveActive, startLoc);
             if (manual) {
               const ra = useReadAloudStore.getState();
               if (ra.active && ra.bookId === bookId) {
                 const endOffset =
                   targetPage + 1 < total
-                    ? active.paginator.firstVisibleLocator(targetPage + 1).offset
-                    : active.sectionDoc.unit.end;
+                    ? liveActive.paginator.firstVisibleLocator(targetPage + 1).offset
+                    : liveActive.sectionDoc.unit.end;
                 readAloud.notifyManualPageTurn(startLoc, endOffset);
               }
             }
           };
 
-          active.paginator.goToPage(targetPage, {
+          liveActive.paginator.goToPage(targetPage, {
             animate: manual,
             isEink,
             ...(velocityPxPerMs !== undefined ? { velocityPxPerMs } : {}),
@@ -479,16 +600,16 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             return;
           }
 
-          const unitsCount = active.sectionDoc.units?.length ?? 1;
-          if (unitIndex + 1 < unitsCount) {
-            await loadAndShowUnit(sess, sectionIndex, {
-              targetUnitIndex: unitIndex + 1,
+          const unitsCount = liveActive.sectionDoc.units?.length ?? 1;
+          if (curUnitIdx + 1 < unitsCount) {
+            await loadAndShowUnit(sess, curSectionIdx, {
+              targetUnitIndex: curUnitIdx + 1,
               notifySpeechFollow: manual,
             });
             return;
           }
 
-          const nextLinear = sess.spine.find((s) => s.index > sectionIndex && s.linear);
+          const nextLinear = sess.spine.find((s) => s.index > curSectionIdx && s.linear);
           if (nextLinear) {
             await loadAndShowUnit(sess, nextLinear.index, {
               targetOffset: 0,
@@ -509,9 +630,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             return;
           }
 
-          if (unitIndex > 0) {
-            await loadAndShowUnit(sess, sectionIndex, {
-              targetUnitIndex: unitIndex - 1,
+          if (curUnitIdx > 0) {
+            await loadAndShowUnit(sess, curSectionIdx, {
+              targetUnitIndex: curUnitIdx - 1,
               targetEndOfSection: true,
               notifySpeechFollow: manual,
             });
@@ -520,7 +641,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
 
           const prevLinear = [...sess.spine]
             .reverse()
-            .find((s) => s.index < sectionIndex && s.linear);
+            .find((s) => s.index < curSectionIdx && s.linear);
           if (prevLinear) {
             await loadAndShowUnit(sess, prevLinear.index, {
               targetEndOfSection: true,
@@ -543,8 +664,6 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       refreshController,
       schedulePositionSave,
       readAloud,
-      unitIndex,
-      sectionIndex,
       loadAndShowUnit,
       finishedScreen,
       host,
@@ -587,7 +706,10 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const sess = sessionRef.current;
       const active = frameManagerRef.current?.getActive();
       if (!sess || !active) return;
-      const resolved = sess.resolveHref(sectionIndex, rawTarget);
+      const curSectionIdx = navCursorRef.current.inFlight
+        ? navCursorRef.current.sectionIndex
+        : active.sectionDoc.index;
+      const resolved = sess.resolveHref(curSectionIdx, rawTarget);
       if (!resolved) return;
       if ('external' in resolved) {
         void host.files.openExternal(resolved.external);
@@ -687,6 +809,8 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
 
     return () => {
       cancelled = true;
+      loadSeqRef.current += 1;
+      navCursorRef.current = { sectionIndex: 0, unitIndex: 0, inFlight: false };
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -706,80 +830,97 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
 
   // Live re-pagination on Appearance / E-Ink / viewport resize / late image/font load
   // Always re-anchors to sticky `readingAnchorRef.current` without mutating it (`[P1-U2]`).
-  useLayoutEffect(() => {
+  const applyRelayout = useCallback((): void => {
     const stage = stageRef.current;
-    const active = frameManagerRef.current?.getActive();
-    const sess = sessionRef.current;
-    if (!stage || !active || !sess) return;
+    const curUnit = frameManagerRef.current?.getActive();
+    const curSess = sessionRef.current;
+    if (!stage || !curUnit || !curSess) return;
 
-    const applyRelayout = (): void => {
-      const curUnit = frameManagerRef.current?.getActive();
-      const curSess = sessionRef.current;
-      if (!curUnit || !curSess || !stageRef.current) return;
+    const curSettings = liveSettingsRef.current;
+    const curEink = liveIsEinkRef.current;
+    const anchor = flushPendingAnchor();
+    const unitRange = curUnit.sectionDoc.unit;
+    if (
+      anchor.section === curUnit.sectionDoc.index &&
+      unitRange.end > unitRange.start &&
+      (anchor.offset < unitRange.start || anchor.offset >= unitRange.end)
+    ) {
+      void loadAndShowUnit(curSess, anchor.section, {
+        targetOffset: anchor.offset,
+        preserveStickyAnchor: true,
+      });
+      return;
+    }
 
-      const anchor = flushPendingAnchor();
-      const unitRange = curUnit.sectionDoc.unit;
-      if (
-        anchor.section === curUnit.sectionDoc.index &&
-        unitRange.end > unitRange.start &&
-        (anchor.offset < unitRange.start || anchor.offset >= unitRange.end)
-      ) {
-        void loadAndShowUnit(curSess, anchor.section, {
-          targetOffset: anchor.offset,
-          preserveStickyAnchor: true,
-        });
-        return;
-      }
-
-      const w = stageRef.current.clientWidth || window.innerWidth || 393;
-      const h = stageRef.current.clientHeight || window.innerHeight || 852;
-      const { safeTop, safeBottom } = readSafeInsets(stageRef.current);
-      const geom =
-        frameManagerRef.current?.updateActiveStylesAndLayout({
-          settings,
-          isEink,
-          frameWidth: w,
-          frameHeight: h,
-          safeTop,
-          safeBottom,
-        }) ??
-        computePaginationGeometry({
-          frameWidth: w,
-          frameHeight: h,
-          fontScale: settings.fontScale,
-          margins: settings.margins,
-          safeTop,
-          safeBottom,
-          isEink,
-          ...(curUnit.sectionDoc.isCoverLike !== undefined
-            ? { isCoverLike: curUnit.sectionDoc.isCoverLike }
-            : {}),
-        });
-      frameManagerRef.current?.updateNeighborsStylesAndLayout({
-        settings,
-        isEink,
+    const w = stage.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 393) || 393;
+    const h = stage.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 852) || 852;
+    const { safeTop, safeBottom } = readSafeInsets(stage);
+    const geom =
+      frameManagerRef.current?.updateActiveStylesAndLayout({
+        settings: curSettings,
+        isEink: curEink,
         frameWidth: w,
         frameHeight: h,
         safeTop,
         safeBottom,
+      }) ??
+      computePaginationGeometry({
+        frameWidth: w,
+        frameHeight: h,
+        fontScale: curSettings.fontScale,
+        margins: curSettings.margins,
+        safeTop,
+        safeBottom,
+        isEink: curEink,
+        ...(curUnit.sectionDoc.isCoverLike !== undefined
+          ? { isCoverLike: curUnit.sectionDoc.isCoverLike }
+          : {}),
       });
-      const newPage = curUnit.paginator.pageOf(anchor.offset);
-      curUnit.paginator.goToPage(newPage, { animate: false, isEink });
-      setPageIndex(newPage);
-      setPageCount(curUnit.paginator.getPageCount());
-      setLayoutVersion((v) => v + 1);
-      setRightMarginPx(geom.G / 2);
-    };
+    frameManagerRef.current?.updateNeighborsStylesAndLayout({
+      settings: curSettings,
+      isEink: curEink,
+      frameWidth: w,
+      frameHeight: h,
+      safeTop,
+      safeBottom,
+    });
+    const newPage = curUnit.paginator.pageOf(anchor.offset);
+    curUnit.paginator.goToPage(newPage, { animate: false, isEink: curEink });
+    setPageIndex(newPage);
+    setPageCount(curUnit.paginator.getPageCount());
+    setLayoutVersion((v) => v + 1);
+    setRightMarginPx(geom.G / 2);
+  }, [flushPendingAnchor, loadAndShowUnit]);
 
-    relayoutFnRef.current = applyRelayout;
-    applyRelayout();
+  // Keep `relayoutFnRef` live from mount so late image/font loads trigger relayout even on a fresh open.
+  relayoutFnRef.current = applyRelayout;
 
+  // Observe stage resize/rotation unconditionally from mount, decoupled from async book load & settings changes.
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return;
+    let lastStageW = stage.clientWidth;
+    let lastStageH = stage.clientHeight;
     const ro = new ResizeObserver(() => {
       if (useRouteStore.getState().textInputFocused) return;
-      applyRelayout();
+      const curStage = stageRef.current;
+      if (!curStage) return;
+      const nextW = curStage.clientWidth;
+      const nextH = curStage.clientHeight;
+      if (nextW === lastStageW && nextH === lastStageH) return;
+      lastStageW = nextW;
+      lastStageH = nextH;
+      relayoutFnRef.current();
     });
     ro.observe(stage);
     return () => ro.disconnect();
+  }, [bookId, host, errorMsg]);
+
+  // Re-paginate only when appearance/theme/E-Ink settings change AND an active frame exists
+  // (avoids redundant initial-open relayout while preserving live updates on setting changes).
+  useLayoutEffect(() => {
+    if (!frameManagerRef.current?.getActive() || !sessionRef.current) return;
+    applyRelayout();
   }, [
     settings.fontScale,
     settings.fontFamily,
@@ -792,7 +933,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     effectiveDark,
     settings.textBoldness,
     isEink,
-    loadAndShowUnit,
+    applyRelayout,
   ]);
 
   useEffect(() => {
@@ -1177,7 +1318,10 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
         onStepChapter={(delta) => {
           if (!session) return;
           const linear = session.spine.filter((s) => s.linear);
-          const curPos = linear.findIndex((s) => s.index === sectionIndex);
+          const curSection = navCursorRef.current.inFlight
+            ? navCursorRef.current.sectionIndex
+            : frameManagerRef.current?.getActive()?.sectionDoc.index ?? sectionIndex;
+          const curPos = linear.findIndex((s) => s.index === curSection);
           const target = linear[Math.max(0, Math.min(linear.length - 1, curPos + delta))];
           if (target) {
             void refreshController.runTurn({

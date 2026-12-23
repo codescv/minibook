@@ -258,11 +258,18 @@ export class Paginator {
     const candidates = this.frameDoc.body.querySelectorAll('table, pre, figure');
     for (const node of candidates) {
       const el = node as HTMLElement;
+      const wasScaled = el.dataset.minibookScaled === '1';
+      if (wasScaled) {
+        el.style.transform = '';
+        el.style.transformOrigin = '';
+        delete el.dataset.minibookScaled;
+      }
       const w = el.scrollWidth;
       if (w > maxW + 2) {
         const ratio = maxW / w;
         el.style.transformOrigin = this.dir === 'rtl' ? 'top right' : 'top left';
         el.style.transform = `scale(${ratio.toFixed(4)})`;
+        el.dataset.minibookScaled = '1';
       }
     }
   }

@@ -279,6 +279,32 @@ test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Securit
     const initial = await getVisibleScrollAndFirstText();
     expect(initial.page).toBe(10);
 
+    // Rotate immediately on fresh open BEFORE ever touching Appearance / A+ to prove ResizeObserver is live from mount!
+    await page.setViewportSize({ width: 852, height: 393 });
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const iframe = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[style*="visibility: visible"]',
+          );
+          return iframe ? parseFloat(iframe.style.width) : 0;
+        }),
+      )
+      .toBe(852);
+    await page.setViewportSize({ width: 393, height: 852 });
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const iframe = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[style*="visibility: visible"]',
+          );
+          return iframe ? parseFloat(iframe.style.width) : 0;
+        }),
+      )
+      .toBe(392);
+    const afterFreshRotationRoundTrip = await getVisibleScrollAndFirstText();
+    expect(afterFreshRotationRoundTrip.page).toBe(10);
+
     // A+ x3 then A- x3 -> returns to exact Page 10!
     await page.keyboard.press('a');
     await expect(page.getByRole('dialog', { name: 'Appearance' })).toBeVisible();

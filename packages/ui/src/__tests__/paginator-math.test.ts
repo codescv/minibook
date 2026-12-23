@@ -593,4 +593,122 @@ describe('[v0.2.12] Unified Zero-Snap Paging (ARCHITECTURE.md §6.3), Paginator 
     hl.paintSearchHit(null, false);
     expect(doc.querySelector('[data-testid="mb-highlight-overlay"]')).toBeNull();
   });
+
+  it('scales oversized table/pre/figure in narrow portrait and clears sticky inline transform when viewport widens without clobbering publisher transforms', () => {
+    const doc = document.implementation.createHTMLDocument('oversized-scale-test');
+    doc.body.innerHTML = [
+      '<p>Prose</p>',
+      '<table id="wide-table"><tr><td>Wide</td></tr></table>',
+      '<pre id="wide-pre">const x = 1;</pre>',
+      '<figure id="pub-figure" style="transform: rotate(2deg); transform-origin: center center;"><figcaption>Fig</figcaption></figure>',
+    ].join('');
+
+    const wideTable = doc.getElementById('wide-table') as HTMLElement;
+    const widePre = doc.getElementById('wide-pre') as HTMLElement;
+    const pubFigure = doc.getElementById('pub-figure') as HTMLElement;
+
+    let tableWidth = 600;
+    let preWidth = 500;
+    let pubFigWidth = 200;
+
+    Object.defineProperty(wideTable, 'scrollWidth', { configurable: true, get: () => tableWidth });
+    Object.defineProperty(widePre, 'scrollWidth', { configurable: true, get: () => preWidth });
+    Object.defineProperty(pubFigure, 'scrollWidth', { configurable: true, get: () => pubFigWidth });
+
+    const tm = new TextMap(doc.body, 'ProseWideconst x = 1;Fig');
+    const sectionDoc = {
+      index: 0,
+      unit: { start: 0, end: 24 },
+      xhtml: doc.body.innerHTML,
+      css: '',
+      lang: 'en',
+      dir: 'ltr' as const,
+      text: { text: 'ProseWideconst x = 1;Fig', blocks: [{ start: 0, end: 24, kind: 'p' as const, lang: 'en' }] },
+      resources: [],
+    };
+
+    // 1. Phone portrait (393x852 -> Cw = 328): table (600) and pre (500) are scaled down and tagged; publisher-styled figure (200) stays untouched
+    const portraitGeom = computePaginationGeometry({
+      frameWidth: 393,
+      frameHeight: 852,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 0,
+      safeBottom: 0,
+      isEink: false,
+    });
+    expect(portraitGeom.Cw).toBe(328);
+
+    const pag = new Paginator({
+      frameDoc: doc,
+      textMap: tm,
+      sectionDoc,
+      geometry: portraitGeom,
+      isEink: false,
+    });
+
+    expect(wideTable.dataset.minibookScaled).toBe('1');
+    expect(wideTable.style.transform).toBe(`scale(${(328 / 600).toFixed(4)})`);
+    expect(wideTable.style.transformOrigin).toBe('top left');
+    expect(widePre.dataset.minibookScaled).toBe('1');
+    expect(widePre.style.transform).toBe(`scale(${(328 / 500).toFixed(4)})`);
+    expect(pubFigure.dataset.minibookScaled).toBeUndefined();
+    expect(pubFigure.style.transform).toBe('rotate(2deg)');
+    expect(pubFigure.style.transformOrigin).toBe('center center');
+
+    // 2. Rotate to wider tablet/landscape (1050x820 -> Cw = 646): previously scaled table & pre clear inline transform and marker; publisher figure stays untouched
+    const wideGeom = computePaginationGeometry({
+      frameWidth: 1050,
+      frameHeight: 820,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 0,
+      safeBottom: 0,
+      isEink: false,
+    });
+    expect(wideGeom.Cw).toBe(646);
+
+    pag.updateGeometry(wideGeom, false);
+
+    expect(wideTable.style.transform).toBe('');
+    expect(wideTable.style.transformOrigin).toBe('');
+    expect(wideTable.dataset.minibookScaled).toBeUndefined();
+    expect(widePre.style.transform).toBe('');
+    expect(widePre.style.transformOrigin).toBe('');
+    expect(widePre.dataset.minibookScaled).toBeUndefined();
+    expect(pubFigure.style.transform).toBe('rotate(2deg)');
+    expect(pubFigure.style.transformOrigin).toBe('center center');
+    expect(pubFigure.dataset.minibookScaled).toBeUndefined();
+
+    // 3. Intermediate width (520x820 -> Cw = 456): table (600) re-scales freshly (ratio 456/600) while pre (500 -> 456/500) re-scales accurately,
+    // and widening again clears both cleanly.
+    const midGeom = computePaginationGeometry({
+      frameWidth: 520,
+      frameHeight: 820,
+      fontScale: 100,
+      margins: 'medium',
+      safeTop: 0,
+      safeBottom: 0,
+      isEink: false,
+    });
+    expect(midGeom.Cw).toBe(456);
+    pag.updateGeometry(midGeom, false);
+    expect(wideTable.dataset.minibookScaled).toBe('1');
+    expect(wideTable.style.transform).toBe(`scale(${(456 / 600).toFixed(4)})`);
+    expect(widePre.dataset.minibookScaled).toBe('1');
+    expect(widePre.style.transform).toBe(`scale(${(456 / 500).toFixed(4)})`);
+
+    // 4. Shrinking content width (or widening viewport back) restores full width
+    tableWidth = 400;
+    preWidth = 400;
+    pubFigWidth = 200;
+    pag.updateGeometry(midGeom, false);
+    expect(wideTable.style.transform).toBe('');
+    expect(wideTable.dataset.minibookScaled).toBeUndefined();
+    expect(widePre.style.transform).toBe('');
+    expect(widePre.dataset.minibookScaled).toBeUndefined();
+    expect(pubFigure.style.transform).toBe('rotate(2deg)');
+
+    pag.destroy();
+  });
 });
