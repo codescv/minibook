@@ -101,7 +101,38 @@ test.describe('@reader @appearance-and-themes Reader Light & Dark Themes and Con
       await searchInput.fill('best of times');
       await expect(contentsDialog.locator('.mb-list-row').first()).toBeVisible();
       await assertNoHorizontalOverflow(page, 'reader contents search');
+
+      // IME composition guard: Escape during composition must NOT blur search input or close sheet
+      await searchInput.focus();
+      const stillFocusedDuringIme = await searchInput.evaluate((el) => {
+        el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'zh' }));
+        const ev = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(ev);
+        const focused1 = document.activeElement === el && !ev.defaultPrevented;
+        const ev2 = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(ev2);
+        const focused2 = document.activeElement === el && !ev2.defaultPrevented;
+        el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+        return focused1 && focused2;
+      });
+      expect(stillFocusedDuringIme).toBe(true);
+      await expect(contentsDialog).toBeVisible();
+
+      // After composition ends, first Escape blurs search input; second Escape closes Contents sheet
       await page.keyboard.press('Escape');
+      expect(await searchInput.evaluate((el) => document.activeElement === el)).toBe(false);
+      await expect(contentsDialog).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(contentsDialog).toHaveCount(0);
 
       errors.assertZeroErrors('reader light/dark & contents');
     } finally {
@@ -154,6 +185,30 @@ test.describe('@read-aloud Read Aloud Bar & Guided 3-Tab VoiceSheet', () => {
       await expect(page.getByTestId('tts-guide-on-device')).toBeVisible();
       await expect(page.getByTestId('kokoro-model-card')).toBeVisible();
       await assertNoHorizontalOverflow(page, 'read-aloud on-device tab');
+
+      // VoiceSheet must float cleanly above ReadAloudBar on desktop with zero overlap
+      const voiceLayout = await page.evaluate(() => {
+        const sheet = document.querySelector<HTMLElement>('.mb-voice-sheet');
+        const bar = document.querySelector<HTMLElement>('.mb-tts-bar');
+        const scroll = sheet?.querySelector<HTMLElement>('.mb-paged-scroll');
+        if (!sheet || !bar || !scroll) return null;
+        const sRect = sheet.getBoundingClientRect();
+        const bRect = bar.getBoundingClientRect();
+        scroll.scrollTop = scroll.scrollHeight;
+        const lastItem = scroll.querySelector<HTMLElement>('.mb-voice-tab-item:last-child');
+        const lastRect = lastItem?.getBoundingClientRect();
+        const scrollRect = scroll.getBoundingClientRect();
+        scroll.scrollTop = 0;
+        return {
+          sheetBottom: sRect.bottom,
+          barTop: bRect.top,
+          lastBottom: lastRect?.bottom ?? 0,
+          scrollBottom: scrollRect.bottom,
+        };
+      });
+      expect(voiceLayout).not.toBeNull();
+      expect(voiceLayout!.sheetBottom).toBeLessThanOrEqual(voiceLayout!.barTop - 4);
+      expect(voiceLayout!.lastBottom).toBeLessThanOrEqual(voiceLayout!.scrollBottom + 1);
       await captureVibeScoutScreenshot(page, '04-read-aloud-voice-sheet');
 
       // Switch to Server tab and verify sub-tabs render cleanly
@@ -166,6 +221,28 @@ test.describe('@read-aloud Read Aloud Bar & Guided 3-Tab VoiceSheet', () => {
       errors.assertZeroErrors('read-aloud voice sheet');
     } finally {
       await context.close();
+    }
+
+    // Mobile narrow viewport: VoiceSheet renders cleanly in Dark mode without overflow or errors
+    const mobile = await openPresetPage(
+      browser,
+      'mobile',
+      '/?book=b_dickens&theme=original&appearance=dark&kokoroState=ready',
+      baseURL,
+      'dark',
+    );
+    try {
+      await expect(mobile.page.getByTestId('reader-screen')).toBeVisible();
+      await mobile.page.keyboard.press('r');
+      await mobile.page.getByTestId('tts-bar-voice-btn').click();
+      const tabs = mobile.page.getByTestId('tts-category-tabs').getByRole('tab');
+      await tabs.nth(1).click();
+      await expect(mobile.page.getByTestId('kokoro-model-card')).toBeVisible();
+      await assertNoHorizontalOverflow(mobile.page, 'read-aloud mobile dark');
+      await mobile.page.keyboard.press('Escape');
+      mobile.errors.assertZeroErrors('read-aloud mobile dark');
+    } finally {
+      await mobile.context.close();
     }
   });
 });
@@ -186,6 +263,24 @@ test.describe('@settings-and-feedback Settings & Feedback UI', () => {
       await page.getByRole('button', { name: 'Settings' }).click();
       await expect(page.getByTestId('settings-screen')).toBeVisible();
       await expect(page.getByTestId('open-agent-feedback-btn')).toBeVisible();
+
+      // Storage Clear button must have explicit destructive button affordance (color + border + fill)
+      const clearBtn = page.getByTestId('settings-clear-cache-btn');
+      await expect(clearBtn).toBeVisible();
+      const lightClearStyle = await clearBtn.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const rowCs = getComputedStyle(el.closest('[data-setting-row="storage"]')!);
+        return {
+          color: cs.color,
+          rowColor: rowCs.color,
+          bg: cs.backgroundColor,
+          borderWidth: parseFloat(cs.borderTopWidth),
+        };
+      });
+      expect(lightClearStyle.color).not.toBe(lightClearStyle.rowColor);
+      expect(lightClearStyle.bg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(lightClearStyle.borderWidth).toBeGreaterThanOrEqual(1);
+
       await assertNoHorizontalOverflow(page, 'settings desktop light');
       await captureVibeScoutScreenshot(page, '05-settings-desktop');
 
@@ -196,9 +291,24 @@ test.describe('@settings-and-feedback Settings & Feedback UI', () => {
       await page.getByTestId('cancel-agent-feedback-btn').click();
       await expect(page.getByTestId('agent-feedback-dialog')).toHaveCount(0);
 
-      // Verify Dark colorScheme parity on Settings
+      // Verify Dark colorScheme parity on Settings (including Clear button affordance)
       await page.emulateMedia({ colorScheme: 'dark' });
+      const darkClearStyle = await clearBtn.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const rowCs = getComputedStyle(el.closest('[data-setting-row="storage"]')!);
+        return {
+          color: cs.color,
+          rowColor: rowCs.color,
+          bg: cs.backgroundColor,
+        };
+      });
+      expect(darkClearStyle.color).not.toBe(darkClearStyle.rowColor);
+      expect(darkClearStyle.bg).not.toBe('rgba(0, 0, 0, 0)');
       await assertNoHorizontalOverflow(page, 'settings desktop dark');
+
+      // Clicking Clear empties cache and hides button cleanly
+      await clearBtn.click();
+      await expect(clearBtn).toHaveCount(0);
 
       errors.assertZeroErrors('settings & feedback');
     } finally {

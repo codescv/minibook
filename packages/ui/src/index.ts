@@ -179,6 +179,7 @@ export {
   computeKeyPolicyVolumePaging,
   handleHardwareKey,
   handleGlobalKeyDown,
+  isImeComposingKeyEvent,
 } from './app/keymap';
 export {
   applyDocumentTheme,

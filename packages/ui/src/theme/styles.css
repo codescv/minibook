@@ -1442,6 +1442,32 @@ body,
   height: 76%;
 }
 
+@media (min-width: 720px) {
+  :root:not([data-eink="1"]):not([data-eink="true"]) .mb-sheet.mb-tts-sheet {
+    bottom: calc(68px + var(--m-safe-bottom));
+    max-height: calc(100% - 88px - var(--m-safe-top) - var(--m-safe-bottom));
+    border-radius: var(--mb-radius-lg);
+    border: var(--mb-sheet-border-width) solid var(--mb-line);
+    box-shadow: var(--mb-shadow-popover);
+    padding: 16px 20px;
+    transition: var(--mb-transition-popover);
+  }
+
+  :root:not([data-eink="1"]):not([data-eink="true"]) .mb-sheet.mb-tts-sheet[data-state="entering"],
+  :root:not([data-eink="1"]):not([data-eink="true"]) .mb-sheet.mb-tts-sheet[data-state="closing"] {
+    transform: translate3d(0, 10px, 0) scale(0.98);
+    opacity: var(--mb-opacity-zero);
+  }
+
+  :root:not([data-eink="1"]):not([data-eink="true"]) .mb-sheet.mb-tts-sheet .mb-sheet-grabber {
+    display: none;
+  }
+
+  :root:not([data-eink="1"]):not([data-eink="true"]) .mb-sheet.mb-voice-sheet {
+    height: min(640px, calc(100% - 88px - var(--m-safe-top) - var(--m-safe-bottom)));
+  }
+}
+
 .mb-voice-tabs,
 .mb-voice-subtabs {
   width: 100%;
@@ -1476,6 +1502,12 @@ body,
 .mb-voice-tab-list {
   display: flex;
   flex-direction: column;
+  padding-bottom: 12px;
+}
+
+:root[data-eink="1"] .mb-voice-tab-list,
+:root[data-eink="true"] .mb-voice-tab-list {
+  padding-bottom: 0;
 }
 
 .mb-voice-tab-item {
@@ -1747,7 +1779,26 @@ body,
   color: var(--mb-danger);
 }
 
-:root[data-eink="1"] .mb-danger-text {
+:root[data-eink="1"] .mb-danger-text,
+:root[data-eink="true"] .mb-danger-text {
+  text-decoration: underline;
+}
+
+.mb-danger-btn {
+  padding: 0 14px;
+  background-color: var(--mb-bg-control);
+  border: var(--mb-border-width) solid var(--mb-line);
+  border-radius: var(--mb-radius);
+  color: var(--mb-danger);
+  font-size: var(--mb-ui-body-size);
+  font-weight: var(--mb-ui-label-weight);
+}
+
+:root[data-eink="1"] .mb-danger-btn,
+:root[data-eink="true"] .mb-danger-btn {
+  background-color: var(--mb-bg);
+  border: var(--mb-border-width) solid var(--mb-line);
+  color: var(--mb-danger);
   text-decoration: underline;
 }
 

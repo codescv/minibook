@@ -17,6 +17,40 @@ export interface ReaderShortcutActions {
 }
 
 let shortcutActions: ReaderShortcutActions = {};
+let activeCompositionTarget: EventTarget | null = null;
+
+function isTargetMatchingActiveComposition(target: EventTarget | null): boolean {
+  if (!activeCompositionTarget) return false;
+  if (
+    typeof Node !== 'undefined' &&
+    activeCompositionTarget instanceof Node &&
+    !activeCompositionTarget.isConnected
+  ) {
+    activeCompositionTarget = null;
+    return false;
+  }
+  if (!target) return false;
+  if (target === activeCompositionTarget) return true;
+  if (
+    typeof Node !== 'undefined' &&
+    target instanceof Node &&
+    activeCompositionTarget instanceof Node
+  ) {
+    return target.contains(activeCompositionTarget) || activeCompositionTarget.contains(target);
+  }
+  return false;
+}
+
+export function isImeComposingKeyEvent(event: KeyboardEvent): boolean {
+  if (event.isComposing || event.key === 'Process' || event.keyCode === 229) {
+    return true;
+  }
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  return (
+    isTargetMatchingActiveComposition(event.target) ||
+    isTargetMatchingActiveComposition(activeEl)
+  );
+}
 
 export function setReaderShortcutActions(actions: ReaderShortcutActions): () => void {
   shortcutActions = actions;
@@ -28,7 +62,7 @@ export function setReaderShortcutActions(actions: ReaderShortcutActions): () => 
 }
 
 export function isEditableElement(el: Element | null): boolean {
-  if (!el) return false;
+  if (!el || typeof el.tagName !== 'string') return false;
   const tag = el.tagName.toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
     const input = el as HTMLInputElement;
@@ -77,6 +111,10 @@ export function handleHardwareKey(key: HardwareKey): boolean {
 }
 
 export function handleGlobalKeyDown(event: KeyboardEvent): void {
+  if (isImeComposingKeyEvent(event)) {
+    return;
+  }
+
   const target = event.target as Element | null;
   if (isEditableElement(target)) {
     if (event.key === 'Escape') {
@@ -185,10 +223,22 @@ export function installKeymapAndPolicySync(
     }
   };
 
+  const onCompositionStart = (e: CompositionEvent): void => {
+    activeCompositionTarget = e.target;
+  };
+  const onCompositionEnd = (): void => {
+    activeCompositionTarget = null;
+  };
+  const onWindowBlur = (): void => {
+    activeCompositionTarget = null;
+  };
   const onFocusIn = (e: FocusEvent): void => {
     useRouteStore.getState().setTextInputFocused(isEditableElement(e.target as Element | null));
   };
-  const onFocusOut = (): void => {
+  const onFocusOut = (e: FocusEvent): void => {
+    if (!e.target || e.target === activeCompositionTarget) {
+      activeCompositionTarget = null;
+    }
     setTimeout(() => {
       useRouteStore.getState().setTextInputFocused(isEditableElement(document.activeElement));
     }, 0);
@@ -215,6 +265,9 @@ export function installKeymapAndPolicySync(
   mqMono?.addEventListener?.('change', syncPolicy);
 
   window.addEventListener('keydown', handleGlobalKeyDown);
+  window.addEventListener('blur', onWindowBlur);
+  document.addEventListener('compositionstart', onCompositionStart);
+  document.addEventListener('compositionend', onCompositionEnd);
   document.addEventListener('focusin', onFocusIn);
   document.addEventListener('focusout', onFocusOut);
   document.addEventListener('visibilitychange', onVisibility);
@@ -222,12 +275,16 @@ export function installKeymapAndPolicySync(
   syncPolicy();
 
   return () => {
+    activeCompositionTarget = null;
     unsubRoute();
     unsubPageable();
     unsubHost();
     mqSlow?.removeEventListener?.('change', syncPolicy);
     mqMono?.removeEventListener?.('change', syncPolicy);
     window.removeEventListener('keydown', handleGlobalKeyDown);
+    window.removeEventListener('blur', onWindowBlur);
+    document.removeEventListener('compositionstart', onCompositionStart);
+    document.removeEventListener('compositionend', onCompositionEnd);
     document.removeEventListener('focusin', onFocusIn);
     document.removeEventListener('focusout', onFocusOut);
     document.removeEventListener('visibilitychange', onVisibility);

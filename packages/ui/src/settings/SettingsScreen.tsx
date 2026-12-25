@@ -23,7 +23,7 @@ import { useUpdateStore } from '../updater/updater';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.17';
+export const APP_VERSION = '0.2.18';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 
@@ -311,10 +311,24 @@ export function SettingsScreen(): ReactElement {
           {cacheBytes > 0 && (
             <button
               type="button"
-              className="mb-icon-btn"
+              className="mb-icon-btn mb-danger-text mb-danger-btn"
+              data-testid="settings-clear-cache-btn"
               onClick={() => {
-                void host.speech.clearCache().then(() => {
+                void host.speech.clearCache().then(async () => {
                   setCacheBytes(0);
+                  try {
+                    if (host.settings.storageUsage) {
+                      const u = await host.settings.storageUsage();
+                      const modelsBytes = u.modelsBytes ?? modelStatus?.installedBytes ?? 0;
+                      setStorageMb(formatBytesMb(u.booksBytes + u.speechCacheBytes + modelsBytes));
+                    } else {
+                      const sz = await host.speech.cacheSize();
+                      const modelsBytes = modelStatus?.installedBytes ?? 0;
+                      setStorageMb(formatBytesMb(sz + modelsBytes));
+                    }
+                  } catch {
+                    // ignore
+                  }
                 });
               }}
             >
@@ -515,6 +529,7 @@ export function SettingsScreen(): ReactElement {
     boldIdx,
     storageMb,
     cacheBytes,
+    modelStatus?.installedBytes,
     feedbackEmail,
     otaStatus,
     activeAppVersion,

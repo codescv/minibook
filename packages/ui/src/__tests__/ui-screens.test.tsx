@@ -828,4 +828,111 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
     m2.unmount();
     c2.remove();
   });
+
+  it('preserves search input focus on Escape during IME composition and blurs cleanly after compositionend', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({ initialSettings: { einkMode: 'off' } });
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+
+    await screen.findByRole('button', { name: /A Tale of Two Cities/i });
+    act(() => {
+      useRouteStore.getState().openBook('b_dickens');
+      useRouteStore.getState().openSheet('contents', { contentsTab: 'search' });
+    });
+
+    const searchInput = (await screen.findByRole('searchbox')) as HTMLInputElement;
+    searchInput.focus();
+    expect(document.activeElement).toBe(searchInput);
+
+    // 1. Escape with native `isComposing: true` must NOT blur or preventDefault
+    const nativeComposingEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      searchInput.dispatchEvent(nativeComposingEsc);
+    });
+    expect(document.activeElement).toBe(searchInput);
+    expect(nativeComposingEsc.defaultPrevented).toBe(false);
+    expect(useRouteStore.getState().activeSheet).toBe('contents');
+
+    // 2. Active `compositionstart` session protects Escape even if synthetic keydown omits `isComposing`
+    act(() => {
+      searchInput.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    });
+    const sessionComposingEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      searchInput.dispatchEvent(sessionComposingEsc);
+    });
+    expect(document.activeElement).toBe(searchInput);
+    expect(sessionComposingEsc.defaultPrevented).toBe(false);
+    expect(useRouteStore.getState().activeSheet).toBe('contents');
+
+    // 3. `key === 'Process'` / `keyCode === 229` IME keydown must NOT blur
+    const processEsc = new KeyboardEvent('keydown', {
+      key: 'Process',
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      searchInput.dispatchEvent(processEsc);
+    });
+    expect(document.activeElement).toBe(searchInput);
+
+    // 4. After `compositionend`, Escape blurs the search input, and a second Escape closes the sheet
+    act(() => {
+      searchInput.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    });
+    const postComposeEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      searchInput.dispatchEvent(postComposeEsc);
+    });
+    expect(document.activeElement).not.toBe(searchInput);
+    expect(postComposeEsc.defaultPrevented).toBe(true);
+    expect(useRouteStore.getState().activeSheet).toBe('contents');
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(useRouteStore.getState().activeSheet).toBeNull();
+
+    mounted.unmount();
+    container.remove();
+  });
+
+  it('renders Settings Storage Clear button with destructive button affordance and updates storage on click', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({ platform: 'desktop', initialSettings: { einkMode: 'off' } });
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    const clearBtn = await screen.findByTestId('settings-clear-cache-btn');
+    expect(clearBtn).toHaveClass('mb-danger-text');
+    expect(clearBtn).toHaveClass('mb-danger-btn');
+
+    const storageRow = container.querySelector('[data-setting-row="storage"]')!;
+    const beforeText = storageRow.textContent ?? '';
+    fireEvent.click(clearBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('settings-clear-cache-btn')).toBeNull();
+    });
+    expect(storageRow.textContent).not.toBe(beforeText);
+
+    mounted.unmount();
+    container.remove();
+  });
 });

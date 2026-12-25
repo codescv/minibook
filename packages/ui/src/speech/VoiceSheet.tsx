@@ -618,7 +618,7 @@ export function VoiceSheet({
                     </button>
                     <button
                       type="button"
-                      className="mb-icon-btn"
+                      className="mb-icon-btn mb-danger-text"
                       data-testid="kokoro-delete-paused-btn"
                       onClick={() => {
                         void modelsApi.remove(KOKORO_MODEL_ID);
@@ -1267,7 +1267,7 @@ export function VoiceSheet({
               {settings.qwenServer && (
                 <button
                   type="button"
-                  className="mb-icon-btn"
+                  className="mb-icon-btn mb-danger-text"
                   data-testid="qwen-clear-btn"
                   onClick={() => {
                     void updateSettings({ qwenServer: null });
@@ -1419,7 +1419,7 @@ export function VoiceSheet({
             {settings.customSpeechServer && (
               <button
                 type="button"
-                className="mb-icon-btn"
+                className="mb-icon-btn mb-danger-text"
                 data-testid="openai-clear-btn"
                 onClick={() => {
                   void host.settings.setSecret('openai-api-key', null);
@@ -1593,7 +1593,7 @@ export function VoiceSheet({
       label={t('voiceAndSpeed')}
       popoverOnDesktop={false}
       listSheet
-      className="mb-voice-sheet"
+      className="mb-voice-sheet mb-tts-sheet"
       onClose={onCloseSheet}
     >
       <div className="mb-sheet-row mb-sheet-row-compact">
@@ -1686,7 +1686,13 @@ export function SleepTimerSheet({
   const current = useReadAloudStore((s) => s.sleepTimer);
 
   return (
-    <Sheet open={open} label={t('sleepTimer')} popoverOnDesktop={false} onClose={onCloseSheet}>
+    <Sheet
+      open={open}
+      label={t('sleepTimer')}
+      popoverOnDesktop={false}
+      className="mb-sleep-sheet mb-tts-sheet"
+      onClose={onCloseSheet}
+    >
       <div role="listbox" aria-label={t('sleepTimer')}>
         {SLEEP_OPTIONS.map((opt) => {
           const active =

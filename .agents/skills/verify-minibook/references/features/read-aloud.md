@@ -23,6 +23,7 @@ watches:
 
 ## Observable Invariants
 - Opening `ReadAloudBar` causes zero reader text reflow; switching across all 3 `VoiceSheet` tabs and Server sub-tabs renders cleanly with zero `console.error`, zero `pageerror`, and zero horizontal overflow.
+- On desktop (`>= 720px`, non-E-Ink), `VoiceSheet` and `SleepTimerSheet` float cleanly above `ReadAloudBar` with zero overlap and full scroll reachability.
 - `VoiceSheet` stays backed by `PagedList` (`layer="sheet"`) so E-Ink mode stays zero-scroll.
 - Normal-mode `ReadAloudBar` auto-hides after 4s unless a sheet is open; E-Ink mode never auto-hides.
 

@@ -32,7 +32,7 @@ watches:
 
 ## Shortcuts & Gestures
 - `ArrowRight` / `PageDown` / `Space` advances page; `ArrowLeft` / `PageUp` / `Shift+Space` turns back.
-- `t` toggles Contents sheet; `/` or `Ctrl/Cmd+F` opens in-book Search; `b` toggles Bookmark; `a` opens Appearance; `r` toggles Read Aloud; `Escape` unwinds sheets/chrome/reader LIFO.
+- `t` toggles Contents sheet; `/` or `Ctrl/Cmd+F` opens in-book Search; `b` toggles Bookmark; `a` opens Appearance; `r` toggles Read Aloud; `Escape` unwinds sheets/chrome/reader LIFO (while preserving focus during active IME composition in editable inputs).
 - 1:1 horizontal pointer/touch drag reveals adjacent page or neighbor chapter frame mid-gesture.
 
 ## Observable Invariants
