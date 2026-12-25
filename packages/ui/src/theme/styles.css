@@ -1968,3 +1968,145 @@ body,
 .mb-feedback-send-btn {
   padding: 0 18px;
 }
+
+/* Android In-App APK OTA Updater (strictly var(--mb-*) tokens, E-Ink compliant) */
+.mb-update-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background-color: var(--mb-bg-sheet);
+  color: var(--mb-fg);
+  border: var(--mb-border-width) solid var(--mb-line);
+  border-radius: var(--mb-radius);
+  box-shadow: var(--mb-shadow);
+  flex-shrink: 0;
+}
+
+.mb-update-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  color: var(--mb-fg);
+}
+
+.mb-update-banner-icon svg {
+  width: 20px;
+  height: 20px;
+  stroke: currentColor;
+  stroke-width: var(--mb-icon-stroke);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.mb-update-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mb-update-banner-headline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mb-update-banner-title {
+  font-size: var(--mb-ui-body-size);
+  line-height: var(--mb-ui-body-lh);
+  font-weight: var(--mb-ui-label-weight);
+  color: var(--mb-fg);
+}
+
+.mb-update-banner-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mb-update-banner-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mb-update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mb-update-action-btn {
+  padding: 0 14px;
+  font-size: var(--mb-ui-caption-size);
+  white-space: nowrap;
+}
+
+.mb-update-action-btn:disabled {
+  opacity: var(--mb-opacity-disabled);
+  cursor: default;
+}
+
+.mb-update-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: var(--mb-hairline-width) solid var(--mb-line);
+}
+
+.mb-update-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--mb-touch-target);
+}
+
+.mb-update-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.mb-update-notes {
+  border-top: var(--mb-hairline-width) solid var(--mb-line);
+  padding-top: 6px;
+}
+
+.mb-update-notes summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.mb-update-notes-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background-color: var(--mb-bg-control);
+  border: var(--mb-hairline-width) solid var(--mb-line);
+  border-radius: var(--mb-radius-sm);
+  font-family: var(--mb-font-ui);
+  font-size: var(--mb-ui-caption-size);
+  line-height: var(--mb-ui-caption-lh);
+  color: var(--mb-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+:root[data-eink="1"] .mb-update-notes-body,
+:root[data-eink="true"] .mb-update-notes-body {
+  overflow-y: visible;
+  max-height: none;
+}

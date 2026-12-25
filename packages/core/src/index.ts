@@ -200,6 +200,26 @@ export {
 } from './speech/providers/QwenSpeechProvider.js';
 export * from './speech/kokoro/index.js';
 
+// In-app Android APK OTA updater (GitHub Releases)
+export {
+  ALLOWED_RELEASE_DOWNLOAD_HOSTS,
+  CURRENT_APP_VERSION,
+  GITHUB_RELEASE_API_URL,
+  GITHUB_RELEASES_ATOM_URL,
+  GITHUB_RELEASES_HTML_URL,
+  GITHUB_RELEASES_LIST_URL,
+  GITHUB_REPO,
+  compareSemver,
+  fetchLatestRelease,
+  isAllowedGithubReleaseUrl,
+  parseGithubReleaseJson,
+  parseGithubReleasesAtom,
+  parseSemver,
+  type FetchLatestReleaseOptions,
+  type ReleaseFetchFn,
+  type ReleaseFetchResponseLike,
+} from './updater/updater.js';
+
 // Utilities
 export {
   bytesToHexLower,

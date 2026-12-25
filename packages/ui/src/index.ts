@@ -11,6 +11,7 @@ import { useImportStore } from './library/ImportController';
 import { installWebDiagLog } from './settings/web-diag-log';
 import { useReadAloudStore } from './speech/ReadAloudController';
 import { useSpeechModelStore } from './speech/speech-model-store';
+import { useUpdateStore } from './updater/updater';
 
 export interface MountedMiniBookApp {
   unmount(): void;
@@ -31,6 +32,7 @@ export function mountMiniBookApp(
   useImportStore.getState().reset();
   useReadAloudStore.getState().reset();
   useSpeechModelStore.getState().setStatus(null);
+  useUpdateStore.getState().reset();
 
   const root = createRoot(container);
   root.render(createElement(StrictMode, null, createElement(App, { host, speechPlayer })));
@@ -52,6 +54,16 @@ export function mountMiniBookApp(
 
 export { App, type AppProps, AppErrorBoundary, type AppErrorBoundaryProps };
 export { initWebOta, OTA_BOOT_SYNC_DELAY_MS } from './app/ota';
+export {
+  DISMISSED_UPDATE_TAG_KEY,
+  STARTUP_UPDATE_DELAY_MS,
+  STARTUP_UPDATE_THROTTLE_MS,
+  useUpdateStore,
+  type CheckForUpdateOptions,
+  type UpdateStatus,
+  type UpdateStoreState,
+} from './updater/updater';
+export { UpdateBanner } from './updater/UpdateBanner';
 export {
   HostProvider,
   useHost,

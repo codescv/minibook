@@ -46,6 +46,7 @@ import {
   type SynthResult,
   type TocItem,
   type Unsubscribe,
+  type UpdaterHostApi,
   type Utterance,
   type Voice,
   type VoiceRef,
@@ -698,12 +699,14 @@ export interface MockPlatformHostOptions {
   readonly synthDelayMs?: number;
   readonly synthRtf?: number;
   readonly ota?: OtaHostApi;
+  readonly updater?: UpdaterHostApi;
 }
 
 export class MockPlatformHost implements PlatformHost, MockHostHooks {
   readonly __isMockHost = true as const;
   readonly info: PlatformHost['info'];
   readonly ota?: OtaHostApi;
+  updater?: UpdaterHostApi;
   private settingsData: AppSettings;
   private readonly secrets = new Map<string, string>();
   private readonly books = new Map<BookId, MockBookFixture>();
@@ -772,6 +775,9 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
     this.synthRtf = options?.synthRtf ?? 0.25;
     if (options?.ota) {
       this.ota = options.ota;
+    }
+    if (options?.updater) {
+      this.updater = options.updater;
     }
 
     const defaultVariant =

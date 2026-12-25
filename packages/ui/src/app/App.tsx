@@ -16,10 +16,23 @@ import { ReaderScreen } from '../reader/ReaderScreen';
 import { SettingsScreen } from '../settings/SettingsScreen';
 import { ReadAloudController } from '../speech/ReadAloudController';
 import { computeEffectiveEink } from '../theme/theme-manager';
+import {
+  STARTUP_UPDATE_DELAY_MS,
+  STARTUP_UPDATE_THROTTLE_MS,
+  useUpdateStore,
+} from '../updater/updater';
 
 export interface AppProps {
   readonly host: PlatformHost;
   readonly speechPlayer: SpeechPlayer;
+  readonly autoCheckUpdates?: boolean | undefined;
+}
+
+function shouldAutoCheckUpdatesByDefault(host: PlatformHost): boolean {
+  if (host.info.platform !== 'android') return false;
+  if ((host as { readonly __isMockHost?: boolean }).__isMockHost) return false;
+  if (typeof navigator === 'undefined') return false;
+  return !/jsdom/i.test(navigator.userAgent || '');
 }
 
 function prefersReducedMotion(): boolean {
@@ -29,7 +42,7 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function AppShell(): ReactElement {
+function AppShell({ autoCheckUpdates }: { readonly autoCheckUpdates?: boolean | undefined }): ReactElement {
   const t = useT();
   const { host, speechPlayer, isEink } = useHostContext();
   const screen = useRouteStore((s) => s.screen);
@@ -245,6 +258,20 @@ function AppShell(): ReactElement {
     return initWebOta(host.ota);
   }, [host]);
 
+  // Silent, throttled startup GitHub Release check for newer Android APKs.
+  useEffect(() => {
+    if (host.info.platform !== 'android') return;
+    const enabled = autoCheckUpdates ?? shouldAutoCheckUpdatesByDefault(host);
+    if (!enabled) return;
+    const timer = setTimeout(() => {
+      void useUpdateStore
+        .getState()
+        .checkForUpdate(host, { silent: true, throttleMs: STARTUP_UPDATE_THROTTLE_MS })
+        .catch(() => undefined);
+    }, STARTUP_UPDATE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [autoCheckUpdates, host]);
+
   return (
     <div className="mb-app">
       {instant ? (
@@ -334,7 +361,7 @@ function AppShell(): ReactElement {
   );
 }
 
-export function App({ host, speechPlayer }: AppProps): ReactElement {
+export function App({ host, speechPlayer, autoCheckUpdates }: AppProps): ReactElement {
   return (
     <AppErrorBoundary
       onResetSettings={() => {
@@ -343,7 +370,7 @@ export function App({ host, speechPlayer }: AppProps): ReactElement {
       }}
     >
       <HostProvider host={host} speechPlayer={speechPlayer}>
-        <AppShell />
+        <AppShell autoCheckUpdates={autoCheckUpdates} />
       </HostProvider>
     </AppErrorBoundary>
   );

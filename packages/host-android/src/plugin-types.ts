@@ -15,6 +15,10 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { createWebFallbackMiniBookBridge } from './web-bridge-fallback.js';
 import type {
+  ApkDownloadAndInstallRequest,
+  ApkDownloadProgress,
+  ApkInstallResult,
+  ApkInstallResumed,
   DeviceInfo,
   EpochMs,
   HardwareKey,
@@ -298,6 +302,8 @@ export interface MiniBookPluginEventMap {
   readonly 'hardware-key': {
     readonly key: HardwareKey;
   };
+  readonly 'apkDownloadProgress': ApkDownloadProgress;
+  readonly 'apkInstallResumed': ApkInstallResumed;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +382,11 @@ export interface MiniBookPlugin {
   setUiLanguage(opts: { readonly lang: UiLanguage }): Promise<void>;
   sendFeedbackEmail(opts: NativeSendFeedbackEmailRequest): Promise<NativeSendFeedbackEmailResponse>;
 
+  readonly updater?: {
+    downloadAndInstallApk(opts: ApkDownloadAndInstallRequest): Promise<ApkInstallResult>;
+    installApkFile(opts: { readonly filePath: string }): Promise<ApkInstallResult>;
+  };
+
   addListener<K extends keyof MiniBookPluginEventMap>(
     eventName: K,
     listener: (payload: MiniBookPluginEventMap[K]) => void,
@@ -445,10 +456,12 @@ export interface MiniBookNativeBridge {
   secretsHas(opts: { name: string }): Promise<{ exists: boolean }>;
   secretsRemove(opts: { name: string }): Promise<void>;
 
-  // external URL, locale & feedback
+  // external URL, locale, feedback & Android APK OTA updater
   openExternal(opts: { url: string }): Promise<void>;
   setUiLanguage(opts: { lang: UiLanguage }): Promise<void>;
   sendFeedbackEmail(opts: NativeSendFeedbackEmailRequest): Promise<NativeSendFeedbackEmailResponse>;
+  downloadAndInstallApk?(opts: ApkDownloadAndInstallRequest): Promise<ApkInstallResult>;
+  installApkFile?(opts: { filePath: string }): Promise<ApkInstallResult>;
 
   // events
   addListener<K extends keyof MiniBookPluginEventMap>(
@@ -544,6 +557,15 @@ export function wrapNativeBridge(bridge: MiniBookNativeBridge): MiniBookPlugin {
     openExternal: (opts) => bridge.openExternal(opts),
     setUiLanguage: (opts) => bridge.setUiLanguage(opts),
     sendFeedbackEmail: (opts) => bridge.sendFeedbackEmail(opts),
+    ...(typeof bridge.downloadAndInstallApk === 'function' &&
+    typeof bridge.installApkFile === 'function'
+      ? {
+          updater: {
+            downloadAndInstallApk: (opts) => bridge.downloadAndInstallApk!(opts),
+            installApkFile: (opts) => bridge.installApkFile!(opts),
+          },
+        }
+      : {}),
     addListener: (eventName, listener) => bridge.addListener(eventName, listener),
   };
 }

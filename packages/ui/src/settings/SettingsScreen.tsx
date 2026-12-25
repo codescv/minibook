@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactElement } from 'react';
 import {
+  compareSemver,
   type EinkModeSetting,
   type FullRefreshCadence,
   type OtaStatus,
@@ -16,8 +17,9 @@ import { ChevronLeftIcon } from '../components/icons';
 import { PagedList } from '../eink/PagedList';
 import { useHostContext } from '../host/HostContext';
 import { useT } from '../i18n';
-import { useSpeechModelStatus } from '../speech/speech-model-store';
+import { stepEinkPct, useSpeechModelStatus } from '../speech/speech-model-store';
 import { computeEffectiveVolumeKeyPaging } from '../theme/theme-manager';
+import { useUpdateStore } from '../updater/updater';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
@@ -53,6 +55,26 @@ export function SettingsScreen(): ReactElement {
   const [cacheBytes, setCacheBytes] = useState<number>(0);
   const [feedbackEmail, setFeedbackEmail] = useState<string>(() => readAgentFeedbackEmail());
   const [otaStatus, setOtaStatus] = useState<OtaStatus | null>(null);
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState<boolean>(false);
+
+  const updateStatus = useUpdateStore((s) => s.status);
+  const updateCurrentVersion = useUpdateStore((s) => s.currentVersion);
+  const updateRelease = useUpdateStore((s) => s.release);
+  const updateProgress = useUpdateStore((s) => s.progressPercent);
+  const updateDownloadedBytes = useUpdateStore((s) => s.downloadedBytes);
+  const updateTotalBytes = useUpdateStore((s) => s.totalBytes);
+  const updateNeedsPermission = useUpdateStore((s) => s.needsPermission);
+  const updateInstallerLaunched = useUpdateStore((s) => s.installerLaunched);
+  const updateError = useUpdateStore((s) => s.error);
+  const checkForUpdate = useUpdateStore((s) => s.checkForUpdate);
+  const downloadUpdate = useUpdateStore((s) => s.downloadUpdate);
+  const installDownloadedApk = useUpdateStore((s) => s.installDownloadedApk);
+
+  const showAndroidUpdater = host.info.platform === 'android';
+
+  useEffect(() => {
+    setReleaseNotesOpen(false);
+  }, [updateRelease?.tagName]);
 
   useEffect(() => {
     if (!host.ota) {
@@ -74,6 +96,10 @@ export function SettingsScreen(): ReactElement {
   }, [host]);
 
   const activeAppVersion = otaStatus?.activeVersion || host.info.appVersion || APP_VERSION;
+  const installedBinaryVersion =
+    otaStatus?.bundledVersion ||
+    (updateStatus !== 'idle' ? updateCurrentVersion : host.info.appVersion) ||
+    APP_VERSION;
 
   useEffect(() => {
     let cancelled = false;
@@ -324,7 +350,137 @@ export function SettingsScreen(): ReactElement {
       ),
     });
 
-    // Version 0.2.15 · Licenses
+    // App Update (Android only — strictly hidden on iOS & Desktop)
+    if (showAndroidUpdater) {
+      const rawPct = updateProgress >= 0 ? Math.min(100, Math.round(updateProgress)) : -1;
+      const displayPct = rawPct >= 0 ? (isEink ? stepEinkPct(rawPct) : rawPct) : -1;
+      const sizeSuffix =
+        updateRelease?.apkSizeBytes && updateRelease.apkSizeBytes > 0
+          ? ` · ${formatBytesMb(updateRelease.apkSizeBytes)}`
+          : '';
+      const hasNewerRelease = Boolean(
+        updateRelease && compareSemver(updateRelease.version, installedBinaryVersion) > 0,
+      );
+      const statusLine =
+        updateStatus === 'checking'
+          ? t('updateCheckingStatus')
+          : updateStatus === 'up-to-date'
+            ? t('updateUpToDateStatus', { version: installedBinaryVersion })
+            : updateStatus === 'available' && updateRelease
+              ? `${t('updateAvailableStatus', { version: updateRelease.version })}${sizeSuffix}`
+              : updateStatus === 'downloading'
+                ? `${
+                    displayPct >= 0
+                      ? t('updateDownloadingPct', { pct: displayPct })
+                      : t('updateConnecting')
+                  }${
+                    !isEink && updateDownloadedBytes > 0
+                      ? ` (${formatBytesMb(updateDownloadedBytes)}${
+                          updateTotalBytes > 0 ? ` / ${formatBytesMb(updateTotalBytes)}` : ''
+                        })`
+                      : ''
+                  }`
+                : updateStatus === 'ready-to-install' && updateRelease
+                  ? updateNeedsPermission
+                    ? t('updateNeedsPermission', { version: updateRelease.version })
+                    : updateInstallerLaunched
+                      ? t('updateInstallerLaunched', { version: updateRelease.version })
+                      : t('updateReadyToInstall', { version: updateRelease.version })
+                  : updateStatus === 'error' && updateError
+                    ? t('updateErrorStatus', { error: updateError })
+                    : t('updateIdleStatus', { version: installedBinaryVersion });
+
+      list.push({
+        key: 'row-app-update',
+        kind: 'row',
+        render: () => (
+          <div className="mb-update-row" data-setting-row="app-update" data-testid="settings-update-section">
+            <div className="mb-update-row-main">
+              <div className="mb-feedback-row-text">
+                <span>{t('updateSectionTitle')}</span>
+                <span className="mb-list-row-meta" data-testid="update-status-text">
+                  {statusLine}
+                </span>
+              </div>
+
+              <div className="mb-update-row-actions">
+                {updateStatus === 'ready-to-install' ? (
+                  <button
+                    type="button"
+                    className="mb-primary-btn mb-update-action-btn"
+                    data-testid="install-update-btn"
+                    onClick={() => {
+                      void installDownloadedApk(host);
+                    }}
+                  >
+                    {updateNeedsPermission ? t('updateGrantAndInstall') : t('updateInstallApk')}
+                  </button>
+                ) : (updateStatus === 'available' ||
+                    (updateStatus === 'error' && hasNewerRelease)) &&
+                  updateRelease ? (
+                  <button
+                    type="button"
+                    className="mb-primary-btn mb-update-action-btn"
+                    data-testid="download-update-btn"
+                    onClick={() => {
+                      void downloadUpdate(host);
+                    }}
+                  >
+                    {t('updateToBtn', { version: updateRelease.version })}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="mb-icon-btn mb-feedback-btn"
+                    disabled={updateStatus === 'checking' || updateStatus === 'downloading'}
+                    data-testid="check-update-btn"
+                    onClick={() => {
+                      void checkForUpdate(host, { silent: false });
+                    }}
+                  >
+                    {updateStatus === 'checking'
+                      ? t('updateCheckingShort')
+                      : updateStatus === 'downloading'
+                        ? displayPct >= 0
+                          ? `${displayPct}%`
+                          : t('updateCheckingShort')
+                        : t('updateCheckBtn')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {updateStatus === 'downloading' && !isEink && displayPct >= 0 && (
+              <div
+                className="mb-progress-track"
+                data-block="true"
+                data-testid="settings-update-progress"
+              >
+                <div className="mb-progress-fill" style={{ width: `${displayPct}%` }} />
+              </div>
+            )}
+
+            {updateRelease &&
+              (updateStatus === 'available' || updateStatus === 'ready-to-install') &&
+              updateRelease.notes && (
+                <details
+                  className="mb-update-notes"
+                  data-testid="update-release-notes"
+                  open={releaseNotesOpen}
+                  onToggle={(e) => setReleaseNotesOpen(e.currentTarget.open)}
+                >
+                  <summary className="mb-list-row-meta">
+                    {t('updateReleaseNotes', { version: updateRelease.version })}
+                  </summary>
+                  <pre className="mb-update-notes-body">{updateRelease.notes}</pre>
+                </details>
+              )}
+          </div>
+        ),
+      });
+    }
+
+    // Version 0.2.16 · Licenses
     list.push({
       key: 'row-version',
       kind: 'row',
@@ -362,6 +518,20 @@ export function SettingsScreen(): ReactElement {
     feedbackEmail,
     otaStatus,
     activeAppVersion,
+    installedBinaryVersion,
+    showAndroidUpdater,
+    updateStatus,
+    updateRelease,
+    updateProgress,
+    updateDownloadedBytes,
+    updateTotalBytes,
+    updateNeedsPermission,
+    updateInstallerLaunched,
+    updateError,
+    checkForUpdate,
+    downloadUpdate,
+    installDownloadedApk,
+    releaseNotesOpen,
     updateSettings,
   ]);
 

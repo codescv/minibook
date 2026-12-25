@@ -1262,6 +1262,61 @@ export interface OtaHostApi {
   resetToBundled(): Promise<boolean>;
 }
 
+/** GitHub Release metadata for in-app Android APK updates (`codescv/minibook`). */
+export interface ReleaseInfo {
+  readonly tagName: string;
+  readonly version: string;
+  readonly title: string;
+  readonly notes: string;
+  readonly publishedAt: string;
+  readonly htmlUrl: string;
+  readonly apkUrl?: string;
+  readonly apkName?: string;
+  readonly apkSizeBytes?: number;
+  readonly sha256SumsUrl?: string;
+}
+
+export interface ApkDownloadProgress {
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+  readonly percent: number;
+}
+
+export interface ApkDownloadAndInstallRequest {
+  readonly url: string;
+  readonly version: string;
+  readonly expectedSize?: number;
+  readonly apkName?: string;
+  readonly sha256SumsUrl?: string;
+}
+
+export interface ApkInstallResult {
+  readonly filePath: string;
+  readonly sizeBytes?: number;
+  readonly sha256?: string;
+  readonly installerLaunched: boolean;
+  readonly installed?: boolean;
+  readonly needsPermission: boolean;
+}
+
+export interface ApkInstallResumed {
+  readonly filePath: string;
+  readonly installerLaunched: boolean;
+}
+
+/** Optional Android native APK updater bridge (`PlatformHost.updater`, Android only). */
+export interface UpdaterHostApi {
+  /** Optional CORS-free native GET helper used for GitHub API & Atom feed fallback. */
+  fetchText?(
+    url: string,
+    headers?: Readonly<Record<string, string>>,
+  ): Promise<{ readonly status: number; readonly body: string }>;
+  downloadAndInstallApk(opts: ApkDownloadAndInstallRequest): Promise<ApkInstallResult>;
+  installApkFile(opts: { readonly filePath: string }): Promise<ApkInstallResult>;
+  onDownloadProgress?(listener: (ev: ApkDownloadProgress) => void): Unsubscribe;
+  onInstallResumed?(listener: (ev: ApkInstallResumed) => void): Unsubscribe;
+}
+
 export interface PlatformHost {
   readonly info: HostInfo;
   readonly library: LibraryApi;
@@ -1274,5 +1329,7 @@ export interface PlatformHost {
   readonly models?: SpeechModelsApi;
   /** Optional silent next-launch Web OTA bridge (native Capacitor hosts only). */
   readonly ota?: OtaHostApi;
+  /** Optional Android native APK OTA updater bridge (absent on iOS and Desktop). */
+  readonly updater?: UpdaterHostApi;
   subscribe(listener: (event: HostEvent) => void): Unsubscribe;
 }

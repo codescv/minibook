@@ -49,6 +49,7 @@ import {
   type SynthResult,
   type UiLanguage,
   type Unsubscribe,
+  type UpdaterHostApi,
   type Voice,
   type WordMark,
 } from '@minibook/core';
@@ -86,6 +87,7 @@ export interface CapacitorHostOptions {
   readonly platform?: 'android' | 'ios';
   readonly appVersion?: string;
   readonly ota?: OtaHostApi;
+  readonly updater?: UpdaterHostApi;
   readonly fetchImpl?: typeof fetch | null;
   readonly onDiagnostic?: (tag: string, message: string) => void;
   readonly edgeProvider?: {
@@ -530,6 +532,85 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
     },
   };
 
+  const updaterApi: UpdaterHostApi | undefined =
+    options?.updater ??
+    (platform === 'android'
+      ? {
+          async fetchText(url, headers) {
+            const res = await plugin.http.request({
+              url,
+              method: 'GET',
+              ...(headers ? { headers } : {}),
+              timeoutMs: 15_000,
+            });
+            const body = res.bodyBase64
+              ? new TextDecoder().decode(base64ToBytes(res.bodyBase64))
+              : '';
+            return { status: res.status, body };
+          },
+          async downloadAndInstallApk(opts) {
+            if (!plugin.updater?.downloadAndInstallApk) {
+              throw Object.assign(new Error('downloadAndInstallApk is unavailable on this host'), {
+                code: 'UNIMPLEMENTED',
+              });
+            }
+            return plugin.updater.downloadAndInstallApk(opts);
+          },
+          async installApkFile(opts) {
+            if (!plugin.updater?.installApkFile) {
+              throw Object.assign(new Error('installApkFile is unavailable on this host'), {
+                code: 'UNIMPLEMENTED',
+              });
+            }
+            return plugin.updater.installApkFile(opts);
+          },
+          onDownloadProgress(listener) {
+            let disposed = false;
+            let handle: PluginListenerHandle | null = null;
+            void plugin
+              .addListener('apkDownloadProgress', (ev) => {
+                if (!disposed) listener(ev);
+              })
+              .then((h) => {
+                if (disposed) {
+                  void h.remove().catch(() => undefined);
+                } else {
+                  handle = h;
+                }
+              })
+              .catch(() => undefined);
+            return () => {
+              disposed = true;
+              const h = handle;
+              handle = null;
+              if (h) void h.remove().catch(() => undefined);
+            };
+          },
+          onInstallResumed(listener) {
+            let disposed = false;
+            let handle: PluginListenerHandle | null = null;
+            void plugin
+              .addListener('apkInstallResumed', (ev) => {
+                if (!disposed) listener(ev);
+              })
+              .then((h) => {
+                if (disposed) {
+                  void h.remove().catch(() => undefined);
+                } else {
+                  handle = h;
+                }
+              })
+              .catch(() => undefined);
+            return () => {
+              disposed = true;
+              const h = handle;
+              handle = null;
+              if (h) void h.remove().catch(() => undefined);
+            };
+          },
+        }
+      : undefined);
+
   const hostObj: PlatformHost = {
     get info(): HostInfo {
       return hostInfo;
@@ -948,6 +1029,7 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
 
     models: modelsApi,
     ota: options?.ota ?? createNativeOtaHostApi(),
+    ...(updaterApi ? { updater: updaterApi } : {}),
 
     device: {
       setImmersive(enabled: boolean): Promise<void> {
