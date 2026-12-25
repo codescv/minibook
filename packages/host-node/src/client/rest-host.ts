@@ -86,7 +86,7 @@ export function createRestPlatformHost(options?: CreateRestPlatformHostOptions):
 
   let currentInfo: HostInfo = options?.initialInfo ?? {
     platform: 'desktop',
-    appVersion: '0.2.15',
+    appVersion: '0.2.16',
     capabilities: {
       nativeSpeechQueue: false,
       volumeKeyPaging: false,
