@@ -82,7 +82,7 @@ public class MiniBookOtaPlugin extends Plugin {
     @PluginMethod
     public void resetToBundled(PluginCall call) {
         try {
-            MiniBookOtaRuntime.getManager(getContext()).resetToBundled();
+            MiniBookOtaRuntime.resetToBundled(getContext());
             JSObject ret = new JSObject();
             ret.put("ok", true);
             call.resolve(ret);

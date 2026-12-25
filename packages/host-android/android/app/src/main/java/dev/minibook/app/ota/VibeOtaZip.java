@@ -72,10 +72,11 @@ public final class VibeOtaZip {
                     continue;
                 }
 
-                if ("native-bridge.js".equalsIgnoreCase(relPath)) {
+                String lowerRel = relPath.toLowerCase(Locale.ROOT);
+                if ("native-bridge.js".equals(lowerRel) || lowerRel.endsWith("/native-bridge.js")) {
                     throw new SecurityException("OTA archive must not contain native-bridge.js");
                 }
-                if (!seenFiles.add(relPath.toLowerCase(Locale.ROOT))) {
+                if (!seenFiles.add(lowerRel)) {
                     throw new SecurityException("Duplicate entry in OTA archive: " + relPath);
                 }
 
