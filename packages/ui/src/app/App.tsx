@@ -3,6 +3,7 @@ import { DEFAULT_APP_SETTINGS, type PlatformHost, type SpeechPlayer } from '@min
 import { AppErrorBoundary } from './ErrorBoundary';
 import { installGlobalBackHandler } from './back';
 import { installKeymapAndPolicySync } from './keymap';
+import { initWebOta } from './ota';
 import { useRouteStore } from './routes';
 import { IconButton } from '../components/IconButton';
 import { CloseIcon } from '../components/icons';
@@ -236,6 +237,13 @@ function AppShell(): ReactElement {
       window.__minibookMounted = true;
     }
   }, []);
+
+  // Silent next-launch OTA: confirm healthy mount to cancel native startup rollback watchdog,
+  // then check for newer signed web bundles quietly in the background.
+  useEffect(() => {
+    if (!host.ota) return;
+    return initWebOta(host.ota);
+  }, [host]);
 
   return (
     <div className="mb-app">

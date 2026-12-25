@@ -272,4 +272,5 @@ export const zhCN: I18nDict = {
   feedbackWebAttachmentNote: '已打开邮件草稿；网页端请手动附上所选图片',
   feedbackGmailShareCopied: '已复制收件邮箱 — 请在分享菜单中选择 Gmail 并粘贴收件人',
   feedbackNoMailApp: '未找到可用的邮件应用',
+  otaPendingNextLaunch: 'v{version} 已就绪，下次启动生效',
 };

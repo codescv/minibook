@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "appId": "dev.minibook.app",
+  "nativeBridgeVersion": 1,
+  "manifestUrl": "https://github.com/codescv/minibook/releases/download/ota-latest/ota-manifest.json",
+  "allowedBundleHosts": [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "publicKeySpkiBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5ImNaNhTvCvz8sW2zwOLJvT0/W/fRFtyt7tjXmsiOgt1mazZb4m1QwQkBWbllij4yR21FmMEEaNOot5jnmEqmA=="
+}

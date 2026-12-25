@@ -1216,6 +1216,52 @@ export type HostEvent =
   | { readonly type: 'device-changed'; readonly device: DeviceInfo }
   | { readonly type: 'speech-model'; readonly status: SpeechModelStatus };
 
+export type OtaSyncState =
+  | 'up_to_date'
+  | 'staged'
+  | 'already_staged'
+  | 'in_progress'
+  | 'incompatible_bridge'
+  | 'blocked_version'
+  | 'disabled'
+  | 'error';
+
+export interface OtaReadyResult {
+  readonly confirmed: boolean;
+  readonly bundledVersion: string;
+  readonly activeVersion: string;
+  readonly isOtaActive: boolean;
+  readonly pendingVersion?: string | null;
+  readonly nativeBridgeVersion?: number;
+}
+
+export interface OtaSyncResult {
+  readonly status: OtaSyncState;
+  readonly bundledVersion: string;
+  readonly activeVersion: string;
+  readonly pendingVersion?: string | null;
+  readonly latestVersion?: string | null;
+  readonly minNativeBridgeVersion?: number;
+  readonly nativeBridgeVersion: number;
+  readonly error?: string;
+}
+
+export interface OtaStatus {
+  readonly bundledVersion: string;
+  readonly activeVersion: string;
+  readonly isOtaActive: boolean;
+  readonly pendingVersion: string | null;
+  readonly nativeBridgeVersion: number;
+  readonly manifestUrl?: string;
+}
+
+export interface OtaHostApi {
+  notifyAppReady(): Promise<OtaReadyResult | null>;
+  sync(options?: { readonly force?: boolean; readonly now?: number }): Promise<OtaSyncResult | null>;
+  getStatus(): Promise<OtaStatus | null>;
+  resetToBundled(): Promise<boolean>;
+}
+
 export interface PlatformHost {
   readonly info: HostInfo;
   readonly library: LibraryApi;
@@ -1226,5 +1272,7 @@ export interface PlatformHost {
   readonly device: DeviceApi;
   /** Optional convenience alias for `speech.models`. */
   readonly models?: SpeechModelsApi;
+  /** Optional silent next-launch Web OTA bridge (native Capacitor hosts only). */
+  readonly ota?: OtaHostApi;
   subscribe(listener: (event: HostEvent) => void): Unsubscribe;
 }

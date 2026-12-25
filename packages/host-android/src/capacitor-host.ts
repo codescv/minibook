@@ -35,6 +35,7 @@ import {
   type LibraryBookDetail,
   type ModelDownloadSource,
   type OpenAiSynthOutput,
+  type OtaHostApi,
   type PlatformHost,
   type RemoteSpeechEngineId,
   type SavedPosition,
@@ -51,6 +52,7 @@ import {
   type Voice,
   type WordMark,
 } from '@minibook/core';
+import { createNativeOtaHostApi } from './ota.js';
 import {
   createDefaultMiniBookPlugin,
   type MiniBookPlugin,
@@ -64,7 +66,7 @@ import { FileLibraryStore } from './storage/FileLibraryStore.js';
 import { PluginByteSource } from './storage/PluginByteSource.js';
 import { base64ToBytes, bytesToBase64 } from './storage/base64.js';
 
-export const CAPACITOR_HOST_VERSION = '0.2.13';
+export const CAPACITOR_HOST_VERSION = '0.2.15';
 
 const SPEECH_CACHE_INDEX_PATH = 'speech-cache-index.json';
 const SPEECH_CACHE_SOFT_CAP_BYTES = 180 * 1024 * 1024; // < 200 MB native cap
@@ -83,6 +85,7 @@ export interface CapacitorHostOptions {
   readonly plugin?: MiniBookPlugin;
   readonly platform?: 'android' | 'ios';
   readonly appVersion?: string;
+  readonly ota?: OtaHostApi;
   readonly fetchImpl?: typeof fetch | null;
   readonly onDiagnostic?: (tag: string, message: string) => void;
   readonly edgeProvider?: {
@@ -944,6 +947,7 @@ export function createCapacitorPlatformHost(options?: CapacitorHostOptions): Pla
     },
 
     models: modelsApi,
+    ota: options?.ota ?? createNativeOtaHostApi(),
 
     device: {
       setImmersive(enabled: boolean): Promise<void> {

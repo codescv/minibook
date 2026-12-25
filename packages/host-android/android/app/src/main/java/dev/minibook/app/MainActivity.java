@@ -7,6 +7,9 @@ import android.graphics.Color;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
@@ -14,6 +17,7 @@ import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
@@ -21,9 +25,13 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.ServerPath;
 import com.getcapacitor.WebViewListener;
+import dev.minibook.app.ota.VibeOtaManager;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Edge-to-edge Capacitor `BridgeActivity` for Books (`dev.minibook.app`, `ARCHITECTURE.md` §6.3, §9.5, §10):
@@ -44,6 +52,12 @@ public class MainActivity extends BridgeActivity {
     private float safeBottomDp = 0f;
     private float safeLeftDp = 0f;
     private boolean einkDetected = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean otaReadyConfirmed = new AtomicBoolean(false);
+    @Nullable private Runnable otaReadyCallback;
+    @Nullable private Runnable otaWatchdogRunnable;
+    private long otaWatchdogRemainingMs = 0L;
+    private long otaWatchdogArmedAtMs = 0L;
 
     public KeyPolicy getKeyPolicy() {
         return keyPolicy;
@@ -53,8 +67,37 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         CrashLogRecorder.install(getApplicationContext(), MiniBookDiagLog.shared());
         registerPlugin(MiniBookPlugin.class);
+        registerPlugin(MiniBookOtaPlugin.class);
+
+        // Evaluate silent next-launch OTA state once per process before Capacitor mounts web root.
+        VibeOtaManager.LaunchDecision otaLaunch =
+            MiniBookOtaRuntime.prepareLaunchOnce(getApplicationContext());
+        if (otaLaunch.otaDirectory != null) {
+            bridgeBuilder.setServerPath(
+                new ServerPath(ServerPath.PathType.BASE_PATH, otaLaunch.otaDirectory.getAbsolutePath())
+            );
+        } else {
+            bridgeBuilder.setServerPath(
+                new ServerPath(ServerPath.PathType.ASSET_PATH, Bridge.DEFAULT_WEB_ASSET_DIR)
+            );
+        }
+        otaReadyConfirmed.set(!otaLaunch.needsConfirmation);
+        if (otaLaunch.needsConfirmation) {
+            otaWatchdogRemainingMs =
+                MiniBookOtaRuntime.getManager(getApplicationContext()).getConfig().watchdogTimeoutMs;
+            otaReadyCallback = () -> {
+                otaReadyConfirmed.set(true);
+                mainHandler.post(this::cancelOtaWatchdog);
+            };
+            MiniBookOtaRuntime.setOnAppReadyCallback(otaReadyCallback);
+        }
+
         super.onCreate(savedInstanceState);
         this.keepRunning = true;
+
+        if (otaLaunch.needsConfirmation && !otaReadyConfirmed.get()) {
+            armOtaWatchdog();
+        }
 
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         EinkDetector.DetectionResult einkInfo = EinkDetector.detect(this);
@@ -232,6 +275,14 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onStart() {
+        super.onStart();
+        if (!otaReadyConfirmed.get() && otaWatchdogRemainingMs > 0L && otaWatchdogRunnable == null) {
+            armOtaWatchdog();
+        }
+    }
+
+    @Override
     public void onPause() {
         this.keepRunning = true;
         super.onPause();
@@ -240,8 +291,70 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        pauseOtaWatchdog();
         this.keepRunning = true;
         super.onStop();
+    }
+
+    @Override
+    public void onDestroy() {
+        cancelOtaWatchdog();
+        MiniBookOtaRuntime.clearOnAppReadyCallback(otaReadyCallback);
+        otaReadyCallback = null;
+        super.onDestroy();
+    }
+
+    private void armOtaWatchdog() {
+        if (otaReadyConfirmed.get() || otaWatchdogRemainingMs <= 0L) return;
+        cancelOtaWatchdog();
+        otaWatchdogArmedAtMs = SystemClock.elapsedRealtime();
+        otaWatchdogRunnable = () -> {
+            otaWatchdogRunnable = null;
+            otaWatchdogArmedAtMs = 0L;
+            if (otaReadyConfirmed.get() || isFinishing() || isDestroyed()) return;
+            VibeOtaManager mgr = MiniBookOtaRuntime.getManager(getApplicationContext());
+            VibeOtaManager.RollbackResult rb = mgr.rollbackUnconfirmedLaunch("watchdog-timeout");
+            if (rb.rolledBack && getBridge() != null) {
+                WebView wv = getBridge().getWebView();
+                if (wv != null) {
+                    wv.clearCache(true);
+                }
+                if (rb.targetDirectory != null) {
+                    getBridge().setServerBasePath(rb.targetDirectory.getAbsolutePath());
+                } else {
+                    getBridge().setServerAssetPath(Bridge.DEFAULT_WEB_ASSET_DIR);
+                }
+                if (rb.needsConfirmation) {
+                    otaWatchdogRemainingMs = mgr.getConfig().watchdogTimeoutMs;
+                    armOtaWatchdog();
+                } else {
+                    otaReadyConfirmed.set(true);
+                    otaWatchdogRemainingMs = 0L;
+                }
+            }
+        };
+        mainHandler.postDelayed(otaWatchdogRunnable, otaWatchdogRemainingMs);
+    }
+
+    private void pauseOtaWatchdog() {
+        if (otaWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(otaWatchdogRunnable);
+            otaWatchdogRunnable = null;
+            if (otaWatchdogArmedAtMs > 0L) {
+                long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - otaWatchdogArmedAtMs);
+                otaWatchdogRemainingMs = Math.max(1_000L, otaWatchdogRemainingMs - elapsed);
+                otaWatchdogArmedAtMs = 0L;
+            }
+        }
+    }
+
+    private void cancelOtaWatchdog() {
+        if (otaWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(otaWatchdogRunnable);
+            otaWatchdogRunnable = null;
+        }
+        otaWatchdogArmedAtMs = 0L;
+        otaWatchdogRemainingMs = 0L;
     }
 
     private void requestNotificationPermissionIfNeeded() {

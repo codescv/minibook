@@ -274,6 +274,7 @@ export const en = {
   feedbackGmailShareCopied:
     'Recipient email copied — select Gmail in the share sheet and paste To:',
   feedbackNoMailApp: 'No email app available',
+  otaPendingNextLaunch: 'v{version} ready for next launch',
 } as const;
 
 export type I18nKey = keyof typeof en;
