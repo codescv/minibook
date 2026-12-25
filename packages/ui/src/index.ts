@@ -51,6 +51,7 @@ export function mountMiniBookApp(
 }
 
 export { App, type AppProps, AppErrorBoundary, type AppErrorBoundaryProps };
+export { initWebOta, OTA_BOOT_SYNC_DELAY_MS } from './app/ota';
 export {
   HostProvider,
   useHost,

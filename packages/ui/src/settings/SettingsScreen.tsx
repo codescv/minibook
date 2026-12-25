@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactElement } from 'react';
 import {
   type EinkModeSetting,
   type FullRefreshCadence,
+  type OtaStatus,
   type TextBoldnessStep,
   type UiLanguage,
 } from '@minibook/core';
@@ -20,7 +21,7 @@ import { computeEffectiveVolumeKeyPaging } from '../theme/theme-manager';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.13';
+export const APP_VERSION = '0.2.15';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 
@@ -51,6 +52,28 @@ export function SettingsScreen(): ReactElement {
   const [storageMb, setStorageMb] = useState<string>('0.0 MB');
   const [cacheBytes, setCacheBytes] = useState<number>(0);
   const [feedbackEmail, setFeedbackEmail] = useState<string>(() => readAgentFeedbackEmail());
+  const [otaStatus, setOtaStatus] = useState<OtaStatus | null>(null);
+
+  useEffect(() => {
+    if (!host.ota) {
+      setOtaStatus(null);
+      return;
+    }
+    let alive = true;
+    void host.ota
+      .getStatus()
+      .then((status) => {
+        if (alive) setOtaStatus(status);
+      })
+      .catch(() => {
+        if (alive) setOtaStatus(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [host]);
+
+  const activeAppVersion = otaStatus?.activeVersion || host.info.appVersion || APP_VERSION;
 
   useEffect(() => {
     let cancelled = false;
@@ -301,7 +324,7 @@ export function SettingsScreen(): ReactElement {
       ),
     });
 
-    // Version 0.2.9 · Licenses
+    // Version 0.2.15 · Licenses
     list.push({
       key: 'row-version',
       kind: 'row',
@@ -312,7 +335,14 @@ export function SettingsScreen(): ReactElement {
           data-setting-row="version-licenses"
           onClick={() => useRouteStore.getState().openSheet('licenses')}
         >
-          <span>{t('versionAndLicenses', { v: host.info.appVersion || APP_VERSION })}</span>
+          <span className="mb-feedback-row-text">
+            <span>{t('versionAndLicenses', { v: activeAppVersion })}</span>
+            {otaStatus?.pendingVersion && (
+              <span className="mb-list-row-meta" data-testid="ota-pending-note">
+                {t('otaPendingNextLaunch', { version: otaStatus.pendingVersion })}
+              </span>
+            )}
+          </span>
           <span className="mb-list-row-meta">▸</span>
         </button>
       ),
@@ -330,6 +360,8 @@ export function SettingsScreen(): ReactElement {
     storageMb,
     cacheBytes,
     feedbackEmail,
+    otaStatus,
+    activeAppVersion,
     updateSettings,
   ]);
 
@@ -385,7 +417,7 @@ export function SettingsScreen(): ReactElement {
       {/* Agent Feedback Sheet */}
       <AgentFeedbackSheet
         open={activeSheet === 'agent-feedback'}
-        appVersion={host.info.appVersion || APP_VERSION}
+        appVersion={activeAppVersion}
         onClose={handleCloseSheet}
         onEmailChanged={setFeedbackEmail}
       />
@@ -398,7 +430,7 @@ export function SettingsScreen(): ReactElement {
       >
         <div className="mb-sheet-row">
           <div>
-            <div style={{ fontWeight: 600 }}>Books (MiniBook) v{host.info.appVersion}</div>
+            <div style={{ fontWeight: 600 }}>Books (MiniBook) v{activeAppVersion}</div>
             <div className="mb-list-row-meta">
               Literata Typeface — SIL Open Font License 1.1 (TypeTogether)
             </div>

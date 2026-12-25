@@ -276,4 +276,5 @@ export const ja: I18nDict = {
   feedbackGmailShareCopied:
     '宛先メールアドレスをコピーしました — 共有シートで Gmail を選び、宛先に貼り付けてください',
   feedbackNoMailApp: '利用可能なメールアプリが見つかりません',
+  otaPendingNextLaunch: 'v{version} 準備完了（次回起動時に適用）',
 };

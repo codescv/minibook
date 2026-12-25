@@ -4,6 +4,19 @@ export {
   type CapacitorHostOptions,
 } from './capacitor-host.js';
 export * from './plugin-types.js';
+export {
+  NativeOta,
+  OTA_BOOT_SYNC_DELAY_MS,
+  OTA_ERROR_RETRY_BACKOFF_MS,
+  OTA_FOREGROUND_SYNC_COOLDOWN_MS,
+  createNativeOtaHostApi,
+  getOtaStatus,
+  notifyOtaAppReady,
+  resetOtaClientState,
+  resetOtaToBundled,
+  syncOtaInBackground,
+  type MiniBookOtaPlugin,
+} from './ota.js';
 export { NativeSpeechPlayer } from './speech/NativeSpeechPlayer.js';
 export {
   createPluginHttpTransport,

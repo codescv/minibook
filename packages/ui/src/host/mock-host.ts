@@ -24,6 +24,7 @@ import {
   type KeyPolicy,
   type LibraryBook,
   type LibraryBookDetail,
+  type OtaHostApi,
   type PlatformHost,
   type ResolvedHref,
   type SavedPosition,
@@ -696,11 +697,13 @@ export interface MockPlatformHostOptions {
   readonly extraShelfBooks?: number;
   readonly synthDelayMs?: number;
   readonly synthRtf?: number;
+  readonly ota?: OtaHostApi;
 }
 
 export class MockPlatformHost implements PlatformHost, MockHostHooks {
   readonly __isMockHost = true as const;
   readonly info: PlatformHost['info'];
+  readonly ota?: OtaHostApi;
   private settingsData: AppSettings;
   private readonly secrets = new Map<string, string>();
   private readonly books = new Map<BookId, MockBookFixture>();
@@ -733,7 +736,7 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
 
     this.info = {
       platform,
-      appVersion: options?.appVersion ?? '0.2.13',
+      appVersion: options?.appVersion ?? '0.2.15',
       capabilities: {
         nativeSpeechQueue: platform !== 'desktop',
         volumeKeyPaging: isAndroid,
@@ -767,6 +770,9 @@ export class MockPlatformHost implements PlatformHost, MockHostHooks {
     };
     this.synthDelayMs = options?.synthDelayMs ?? 15;
     this.synthRtf = options?.synthRtf ?? 0.25;
+    if (options?.ota) {
+      this.ota = options.ota;
+    }
 
     const defaultVariant =
       platform === 'ios'
