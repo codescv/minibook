@@ -53,6 +53,7 @@ public class MainActivity extends BridgeActivity {
     private float safeBottomDp = 0f;
     private float safeLeftDp = 0f;
     private boolean einkDetected = false;
+    private volatile boolean activityResumed = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean otaReadyConfirmed = new AtomicBoolean(false);
     @Nullable private Runnable otaReadyCallback;
@@ -74,6 +75,10 @@ public class MainActivity extends BridgeActivity {
 
     public KeyPolicy getKeyPolicy() {
         return keyPolicy;
+    }
+
+    public boolean isActivityResumed() {
+        return activityResumed && !isFinishing() && !isDestroyed();
     }
 
     @Override
@@ -125,6 +130,7 @@ public class MainActivity extends BridgeActivity {
 
         MiniBookPlugin.handleIncomingIntent(this, getIntent());
         MiniBookPlugin.scanDroppedInUserBooks(this);
+        MiniBookPlugin.cleanupStaleUpdateFiles(this);
         requestNotificationPermissionIfNeeded();
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -283,11 +289,13 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        activityResumed = true;
         if (getWindow() != null) {
             ViewCompat.requestApplyInsets(getWindow().getDecorView());
         }
         syncSafeAreaCssVars();
         MiniBookPlugin.scanDroppedInUserBooks(this);
+        MiniBookPlugin.resumePendingApkInstall(this);
     }
 
     @Override
@@ -300,6 +308,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        activityResumed = false;
         this.keepRunning = true;
         super.onPause();
         // Never stop ReadAloudService when leaving MainActivity

@@ -48,6 +48,9 @@ function patchIfExists(rel, replacer) {
 patchIfExists('packages/host-node/src/server/main.ts', (src) =>
   src.replace(/export const MINIBOOK_VERSION = '[^']+';/, `export const MINIBOOK_VERSION = '${nextVersion}';`),
 );
+patchIfExists('packages/core/src/updater/updater.ts', (src) =>
+  src.replace(/export const CURRENT_APP_VERSION = '[^']+';/, `export const CURRENT_APP_VERSION = '${nextVersion}';`),
+);
 patchIfExists('packages/host-android/src/capacitor-host.ts', (src) =>
   src.replace(/export const CAPACITOR_HOST_VERSION = '[^']+';/, `export const CAPACITOR_HOST_VERSION = '${nextVersion}';`),
 );

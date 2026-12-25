@@ -6,4 +6,5 @@
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
     <cache-path name="feedback" path="feedback/" />
+    <cache-path name="updates" path="updates/" />
 </paths>

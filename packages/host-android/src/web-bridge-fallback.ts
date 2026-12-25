@@ -655,6 +655,18 @@ export function createWebFallbackMiniBookBridge(): MiniBookNativeBridge {
       });
     },
 
+    async downloadAndInstallApk() {
+      throw Object.assign(new Error('downloadAndInstallApk is not implemented on web'), {
+        code: 'UNIMPLEMENTED',
+      });
+    },
+
+    async installApkFile() {
+      throw Object.assign(new Error('installApkFile is not implemented on web'), {
+        code: 'UNIMPLEMENTED',
+      });
+    },
+
     async addListener<K extends keyof MiniBookPluginEventMap>(
       eventName: K,
       listenerFunc: (payload: MiniBookPluginEventMap[K]) => void,

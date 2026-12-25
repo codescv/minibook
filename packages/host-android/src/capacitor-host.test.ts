@@ -9,6 +9,8 @@ import {
   memoryByteSource,
   openBook,
   sanitizeReadableBookFileName,
+  type ApkDownloadAndInstallRequest,
+  type ApkInstallResult,
   type HostEvent,
   type InspectedBook,
   type SpeechEvent,
@@ -47,6 +49,14 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
   uiLanguageCalls: UiLanguage[] = [];
   feedbackCalls: NativeSendFeedbackEmailRequest[] = [];
   feedbackResponse: NativeSendFeedbackEmailResponse = { ok: true, mode: 'email' };
+  downloadApkCalls: Array<{
+    url: string;
+    version: string;
+    expectedSize?: number;
+    apkName?: string;
+    sha256SumsUrl?: string;
+  }> = [];
+  installApkCalls: string[] = [];
   einkDevice = {
     eink: false,
     vendor: null as string | null,
@@ -438,6 +448,8 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
     this.feedbackCalls.push(opts);
     return this.feedbackResponse;
   }
+  downloadAndInstallApk?: (opts: ApkDownloadAndInstallRequest) => Promise<ApkInstallResult>;
+  installApkFile?: (opts: { filePath: string }) => Promise<ApkInstallResult>;
 
   async addListener<K extends keyof MiniBookPluginEventMap>(
     eventName: K,
@@ -1157,5 +1169,82 @@ describe('@minibook/host-android PluginByteSource, FileLibraryStore & CapacitorP
     expect(diags.some((d) => d.tag === 'BRIDGE' && d.message.includes('sendFeedbackEmail failed'))).toBe(
       true,
     );
+  });
+
+  it('wires Android APK updater bridge (fetchText, downloadAndInstallApk, installApkFile, events) on Android only and omits it on iOS', async () => {
+    const bridge = new InMemoryNativeBridge();
+    bridge.downloadAndInstallApk = async (opts) => {
+      bridge.downloadApkCalls.push(opts);
+      return {
+        filePath: '/cache/updates/minibook-0.2.17.apk',
+        sizeBytes: 48_000_000,
+        installerLaunched: false,
+        needsPermission: true,
+      };
+    };
+    bridge.installApkFile = async (opts) => {
+      bridge.installApkCalls.push(opts.filePath);
+      return {
+        filePath: opts.filePath,
+        installerLaunched: true,
+        needsPermission: false,
+      };
+    };
+
+    const iosHost = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'ios',
+    });
+    expect(iosHost.updater).toBeUndefined();
+
+    const androidHost = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'android',
+    });
+    expect(androidHost.updater).toBeDefined();
+
+    bridge.httpBodyOverride = new TextEncoder().encode('{"tag_name":"v0.2.17"}');
+    const fetched = await androidHost.updater!.fetchText!(
+      'https://api.github.com/repos/codescv/minibook/releases/latest',
+      { Accept: 'application/vnd.github+json' },
+    );
+    expect(fetched).toEqual({ status: 200, body: '{"tag_name":"v0.2.17"}' });
+
+    const progressEvents: number[] = [];
+    const resumedEvents: boolean[] = [];
+    const unsubProg = androidHost.updater!.onDownloadProgress!((ev) => {
+      progressEvents.push(ev.percent);
+    });
+    const unsubResumed = androidHost.updater!.onInstallResumed!((ev) => {
+      resumedEvents.push(ev.installerLaunched);
+    });
+    await Promise.resolve();
+
+    bridge.emitEvent('apkDownloadProgress', {
+      downloadedBytes: 24_000_000,
+      totalBytes: 48_000_000,
+      percent: 50,
+    });
+    bridge.emitEvent('apkInstallResumed', {
+      filePath: '/cache/updates/minibook-0.2.17.apk',
+      installerLaunched: true,
+    });
+    expect(progressEvents).toEqual([50]);
+    expect(resumedEvents).toEqual([true]);
+    unsubProg();
+    unsubResumed();
+
+    const dlRes = await androidHost.updater!.downloadAndInstallApk({
+      url: 'https://github.com/codescv/minibook/releases/download/v0.2.17/minibook-v0.2.17.apk',
+      version: '0.2.17',
+    });
+    expect(dlRes.needsPermission).toBe(true);
+    expect(bridge.downloadApkCalls).toHaveLength(1);
+
+    const instRes = await androidHost.updater!.installApkFile({
+      filePath: '/cache/updates/minibook-0.2.17.apk',
+    });
+    expect(instRes.installerLaunched).toBe(true);
+    expect(bridge.installApkCalls).toEqual(['/cache/updates/minibook-0.2.17.apk']);
   });
 });

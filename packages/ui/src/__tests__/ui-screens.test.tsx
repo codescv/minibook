@@ -123,12 +123,13 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
       'text-boldness',
       'storage',
       'agent-feedback',
+      'app-update',
       'version-licenses',
     ]);
 
-    // Distinct union of all settings rows across both modes is 9 (READING 6 + ABOUT 3)
+    // Distinct union of all settings rows across both modes is 10 (READING 6 + ABOUT 4)
     const allDistinctRows = new Set([...desktopRows, ...einkRows]);
-    expect(allDistinctRows.size).toBe(9);
+    expect(allDistinctRows.size).toBe(10);
 
     // E-Ink toggles use 2px-bordered On/Off group (`role="group"`), zero switch sliders
     expect(c2.querySelectorAll('[role="switch"]')).toHaveLength(0);

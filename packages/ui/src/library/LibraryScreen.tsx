@@ -15,6 +15,7 @@ import { PagedList } from '../eink/PagedList';
 import { useHostContext } from '../host/HostContext';
 import { useT } from '../i18n';
 import { useReadAloudStore, type ReadAloudController } from '../speech/ReadAloudController';
+import { UpdateBanner } from '../updater/UpdateBanner';
 import { CoverTile, ImportStatusTile } from './CoverTile';
 import {
   formatBookFormatLabel,
@@ -194,6 +195,8 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
             </IconButton>
           </div>
         </header>
+
+        <UpdateBanner />
 
         {showSearch && (
           <div className="mb-library-search-wrap">
