@@ -8,7 +8,7 @@ const APP_VERSION = (
   }
 ).version;
 
-test.describe('MiniBook Agent Feedback Sheet (Normal & E-Ink)', () => {
+test.describe('@settings-and-feedback MiniBook Agent Feedback Sheet (Normal & E-Ink)', () => {
   test('saves email, previews minibook subject, dispatches native feedback with 10m logs, and falls back to mailto when logs OFF', async ({
     page,
   }) => {

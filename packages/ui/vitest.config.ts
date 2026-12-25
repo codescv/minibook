@@ -7,7 +7,7 @@ export default defineConfig({
     name: '@minibook/ui',
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
-    include: ['src/__tests__/**/*.test.{ts,tsx}'],
+    include: ['src/**/*.test.{ts,tsx}'],
     css: true,
   },
 });

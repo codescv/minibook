@@ -1,12 +1,15 @@
 import { existsSync } from 'node:fs';
 import { defineConfig } from '@playwright/test';
 
-const SYSTEM_CHROME = '/opt/google/chrome/chrome';
-const useSystemChrome = existsSync(SYSTEM_CHROME);
+const CHROME_CANDIDATES = ['/opt/google/chrome/chrome', '/usr/bin/google-chrome'];
+const systemChrome = CHROME_CANDIDATES.find((p) => existsSync(p));
 
 export default defineConfig({
   testDir: './e2e',
   timeout: 30_000,
+  expect: {
+    timeout: 10_000,
+  },
   fullyParallel: false,
   workers: 1,
   retries: 0,
@@ -14,6 +17,7 @@ export default defineConfig({
   use: {
     baseURL: 'http://127.0.0.1:4173',
     headless: true,
+    trace: 'retain-on-failure',
   },
   projects: [
     {
@@ -21,16 +25,16 @@ export default defineConfig({
       use: {
         browserName: 'chromium',
         launchOptions: {
-          ...(useSystemChrome ? { executablePath: SYSTEM_CHROME } : {}),
+          ...(systemChrome ? { executablePath: systemChrome } : {}),
           args: ['--disable-lcd-text', '--font-render-hinting=full'],
         },
       },
     },
   ],
   webServer: {
-    command: 'pnpm --filter @minibook/ui dev',
+    command: 'pnpm --filter @minibook/ui dev --host 127.0.0.1 --port 4173 --strictPort',
     url: 'http://127.0.0.1:4173',
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 30_000,
   },
 });

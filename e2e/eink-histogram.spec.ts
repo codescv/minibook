@@ -201,7 +201,7 @@ async function assertStrictTwoColorHistogram(
   ).toBe(0);
 }
 
-test.describe('Android E-Ink Mode (`墨水屏模式`) Full-App Crawl & 2-Colour Histogram', () => {
+test.describe('@eink-mode Android E-Ink Mode (`墨水屏模式`) Full-App Crawl & 2-Colour Histogram', () => {
   test('verifies strict #000000/#FFFFFF 2-colour histogram, PagedList, 6-icon chrome, TTS underline & Settings', async ({
     page,
   }) => {

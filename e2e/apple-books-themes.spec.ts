@@ -9,7 +9,7 @@ function rgbToHex(rgb: string): string {
   return `#${hex}`;
 }
 
-test.describe('Apple Books Orthogonal Appearance (Light / Dark / Match System) & Per-Theme Palettes', () => {
+test.describe('@appearance-and-themes Apple Books Orthogonal Appearance (Light / Dark / Match System) & Per-Theme Palettes', () => {
   test('selecting Calm + Match System preserves #F4ECD8 in light mode, live-switches to Calm Dark #2B251E in dark mode, and switches back to #F4ECD8 in light mode', async ({
     page,
   }) => {

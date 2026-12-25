@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test.describe('Multicol Pagination, Constant Vertical Geometry & 4-Layer Security', () => {
+test.describe('@reader Multicol Pagination, Constant Vertical Geometry & 4-Layer Security', () => {
   test('enforces Cw <= 34em, n*(Cw+G)==Vw, text rects inside [G/2-1, Vw-G/2+1], and resolves XML-namespaced SVG <image xlink:href="mb-res:..."> with zero CSP errors', async ({
     page,
   }) => {

@@ -78,7 +78,15 @@ function findStylesheetHref(wwwDir: string): string {
   return m?.[1] ?? '/assets/index.css';
 }
 
-test.describe('Production Capacitor www Bundle (Clang-Format Guard, CSP, WebKit & Chromium)', () => {
+test.describe('@library @reader Production Capacitor www Bundle (Clang-Format Guard, CSP, WebKit & Chromium)', () => {
+  test.beforeAll(() => {
+    if (!existsSync(join(ANDROID_WWW_DIR, 'index.html'))) {
+      execFileSync('pnpm', ['--filter', '@minibook/host-android', 'run', 'build:web'], {
+        cwd: ROOT_DIR,
+        stdio: 'pipe',
+      });
+    }
+  });
   test('guards every emitted .js bundle with /* clang-format off */ and passes node --check', () => {
     expect(existsSync(join(ANDROID_WWW_DIR, 'index.html'))).toBe(true);
     expect(existsSync(join(ANDROID_WWW_DIR, 'boot-diag.js'))).toBe(true);
@@ -184,11 +192,21 @@ test.describe('Production Capacitor www Bundle (Clang-Format Guard, CSP, WebKit 
       if (!existsSync(wkExecPath)) {
         return;
       }
-      const wkBrowser = await webkit.launch({
-        headless: true,
-        executablePath: wkExecPath,
-        args: [],
-      });
+      let wkBrowser;
+      try {
+        wkBrowser = await webkit.launch({
+          headless: true,
+          executablePath: wkExecPath,
+          args: [],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Gracefully skip WebKit sub-check when host OS lacks WebKit's linked ICU/shared libs
+        if (/error while loading shared libraries|cannot open shared object file/i.test(msg)) {
+          return;
+        }
+        throw err;
+      }
       try {
         for (const vp of [
           { width: 393, height: 852, colorScheme: 'light' as const },
