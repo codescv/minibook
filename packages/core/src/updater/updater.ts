@@ -11,7 +11,7 @@
 import type { ReleaseInfo } from '../types.js';
 
 export const GITHUB_REPO = 'codescv/minibook';
-export const CURRENT_APP_VERSION = '0.2.16';
+export const CURRENT_APP_VERSION = '0.2.17';
 export const GITHUB_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const GITHUB_RELEASES_LIST_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=5`;
 export const GITHUB_RELEASES_ATOM_URL = `https://github.com/${GITHUB_REPO}/releases.atom`;
