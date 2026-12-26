@@ -28,6 +28,7 @@ import { KokoroG2PClient, isKokoroCompatibleLang } from './KokoroG2PClient';
 import { useSpeechModelStore, isNaturalSystemVoiceEntry } from './speech-model-store';
 
 const MIN_QUEUE_HORIZON = 25;
+const DEFAULT_POSITION_SAVE_THROTTLE_MS = 12_000;
 
 function normalizeLangTagClean(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -223,6 +224,7 @@ export class ReadAloudController {
   private readonly autoPageTurn = new AutoPageTurn();
   private readonly g2p: KokoroG2PClient;
   private readonly ownsG2P: boolean;
+  private readonly positionSaveThrottleMs: number;
 
   private scheduler: SynthScheduler | null = null;
   private unsubPlayer: (() => void) | null = null;
@@ -242,8 +244,25 @@ export class ReadAloudController {
   private pendingVoiceSwitchResume: boolean | null = null;
   private g2pPreloaded = false;
 
+  private lastSavedPositionMs = 0;
+  private lastSavedPositionSection: number | null = null;
+  private lastSavedPositionBookId: BookId | null = null;
+  private pendingPositionSave: { readonly bookId: BookId; readonly utterance: Utterance } | null =
+    null;
+  private forceNextUtteranceSave = false;
+
   private viewAdapter: AutoPageTurnViewAdapter | null = null;
   private manualTurnDebounce: ReturnType<typeof setTimeout> | null = null;
+
+  private readonly onDocumentVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      this.flushPendingPositionSave();
+    }
+  };
+
+  private readonly onWindowPageHide = (): void => {
+    this.flushPendingPositionSave();
+  };
 
   constructor(deps: {
     readonly host: PlatformHost;
@@ -251,17 +270,29 @@ export class ReadAloudController {
     readonly getSettings: () => AppSettings;
     readonly getIsEink: () => boolean;
     readonly g2pClient?: KokoroG2PClient;
+    readonly positionSaveThrottleMs?: number;
   }) {
     this.host = deps.host;
     this.player = deps.player;
     this.getSettings = deps.getSettings;
     this.getIsEink = deps.getIsEink;
+    this.positionSaveThrottleMs = Math.max(
+      0,
+      deps.positionSaveThrottleMs ?? DEFAULT_POSITION_SAVE_THROTTLE_MS,
+    );
     if (deps.g2pClient) {
       this.g2p = deps.g2pClient;
       this.ownsG2P = false;
     } else {
       this.g2p = new KokoroG2PClient();
       this.ownsG2P = true;
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onDocumentVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.onWindowPageHide);
     }
 
     this.unsubPlayer = this.player.subscribe((ev) => this.handlePlayerEvent(ev));
@@ -611,6 +642,7 @@ export class ReadAloudController {
       if (this.pendingVoiceSwitchResume !== null) {
         this.pendingVoiceSwitchResume = false;
       }
+      this.flushPendingPositionSave();
       this.player.pause();
       useReadAloudStore.setState({ status: 'paused' });
     } else {
@@ -623,7 +655,7 @@ export class ReadAloudController {
     }
   }
 
-  stop(): void {
+  stop(options?: { readonly persistPosition?: boolean }): void {
     this.voiceSwitchGeneration += 1;
     this.pendingVoiceSwitchResume = null;
     this.clearManualTurnTimer();
@@ -633,9 +665,18 @@ export class ReadAloudController {
     this.suppressBackwardSnapForId = null;
 
     const st = useReadAloudStore.getState();
-    if (st.active && st.bookId && st.activeUtterance && this.session) {
-      this.persistUtterancePosition(st.bookId, st.activeUtterance);
+    if (options?.persistPosition !== false) {
+      if (this.pendingPositionSave && this.session) {
+        this.flushPendingPositionSave();
+      } else if (st.active && st.bookId && st.activeUtterance && this.session) {
+        this.persistUtterancePosition(st.bookId, st.activeUtterance, { immediate: true });
+      }
     }
+    this.pendingPositionSave = null;
+    this.lastSavedPositionMs = 0;
+    this.lastSavedPositionSection = null;
+    this.lastSavedPositionBookId = null;
+    this.forceNextUtteranceSave = false;
 
     this.player.stop();
     if (this.ownsSession && this.session) {
@@ -661,6 +702,7 @@ export class ReadAloudController {
     if (!st.active || !st.bookId || !this.session) return false;
 
     if (!this.isSectionInContiguousQueue(locator.section)) {
+      this.forceNextUtteranceSave = true;
       void this.rebuildContiguousQueue({
         bookId: st.bookId,
         startLocator: locator,
@@ -682,6 +724,10 @@ export class ReadAloudController {
     });
     if (!hit) return false;
 
+    this.forceNextUtteranceSave = true;
+    if (st.status === 'paused') {
+      this.persistUtterancePosition(st.bookId, hit, { immediate: true });
+    }
     const hitIdx = Math.max(0, this.utterances.findIndex((u) => u.id === hit.id));
     void this.stockAheadUntilHorizon(hitIdx, MIN_QUEUE_HORIZON).then((added) => {
       if (added.length > 0) {
@@ -694,19 +740,25 @@ export class ReadAloudController {
   }
 
   stepSentence(delta: -1 | 1): void {
-    const cur = useReadAloudStore.getState().activeUtterance;
+    const st = useReadAloudStore.getState();
+    const cur = st.activeUtterance;
     if (!cur) return;
     const idx = this.utterances.findIndex((u) => u.id === cur.id);
     if (idx < 0) return;
     const target = this.utterances[Math.max(0, Math.min(this.utterances.length - 1, idx + delta))];
     if (target) {
+      this.forceNextUtteranceSave = true;
+      if (st.status === 'paused' && st.bookId) {
+        this.persistUtterancePosition(st.bookId, target, { immediate: true });
+      }
       this.scheduler?.onUtteranceStart(target.id);
       this.player.seekTo(target.id);
     }
   }
 
   stepParagraph(delta: -1 | 1): void {
-    const cur = useReadAloudStore.getState().activeUtterance;
+    const st = useReadAloudStore.getState();
+    const cur = st.activeUtterance;
     if (!cur) return;
     const idx = this.utterances.findIndex((u) => u.id === cur.id);
     if (idx < 0) return;
@@ -715,6 +767,10 @@ export class ReadAloudController {
       for (let i = idx + 1; i < this.utterances.length; i++) {
         const cand = this.utterances[i]!;
         if (cand.section !== cur.section || cand.blockIndex !== cur.blockIndex) {
+          this.forceNextUtteranceSave = true;
+          if (st.status === 'paused' && st.bookId) {
+            this.persistUtterancePosition(st.bookId, cand, { immediate: true });
+          }
           this.scheduler?.onUtteranceStart(cand.id);
           this.player.seekTo(cand.id);
           return;
@@ -736,6 +792,10 @@ export class ReadAloudController {
           (u) => u.section === targetSection && u.blockIndex === targetBlock,
         );
         if (firstInBlock) {
+          this.forceNextUtteranceSave = true;
+          if (st.status === 'paused' && st.bookId) {
+            this.persistUtterancePosition(st.bookId, firstInBlock, { immediate: true });
+          }
           this.scheduler?.onUtteranceStart(firstInBlock.id);
           this.player.seekTo(firstInBlock.id);
         }
@@ -977,6 +1037,7 @@ export class ReadAloudController {
 
     // Out-of-order jump (e.g. backward to an earlier chapter or past buffered horizon):
     // rebuild contiguous queue from `pageStart.section` so `highestQueuedSection` and player queue never skip chapters!
+    this.forceNextUtteranceSave = true;
     if (!this.isSectionInContiguousQueue(pageStart.section)) {
       await this.rebuildContiguousQueue({
         bookId,
@@ -1064,6 +1125,12 @@ export class ReadAloudController {
   }
 
   dispose(): void {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onDocumentVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.onWindowPageHide);
+    }
     if (this.preloadTimer !== null) {
       clearTimeout(this.preloadTimer);
       this.preloadTimer = null;
@@ -1241,8 +1308,13 @@ export class ReadAloudController {
     }
   }
 
-  private persistUtterancePosition(bookId: BookId, u: Utterance): void {
+  private writeUtterancePositionNow(bookId: BookId, u: Utterance, now: number): void {
     if (!this.session) return;
+    this.pendingPositionSave = null;
+    this.forceNextUtteranceSave = false;
+    this.lastSavedPositionMs = now;
+    this.lastSavedPositionSection = u.section;
+    this.lastSavedPositionBookId = bookId;
     const fraction = fractionForSessionLocator(this.session, {
       section: u.section,
       offset: u.start,
@@ -1253,9 +1325,34 @@ export class ReadAloudController {
         offset: u.start,
         fraction,
         snippet: u.text.slice(0, 32),
-        updatedAt: Date.now(),
+        updatedAt: now,
       })
       .catch(() => {});
+  }
+
+  private flushPendingPositionSave(): void {
+    const pending = this.pendingPositionSave;
+    if (!pending || !this.session) return;
+    this.writeUtterancePositionNow(pending.bookId, pending.utterance, Date.now());
+  }
+
+  private persistUtterancePosition(
+    bookId: BookId,
+    u: Utterance,
+    options?: { readonly immediate?: boolean },
+  ): void {
+    if (!this.session) return;
+    const now = Date.now();
+    this.pendingPositionSave = { bookId, utterance: u };
+    const shouldWriteNow =
+      options?.immediate === true ||
+      this.forceNextUtteranceSave ||
+      this.lastSavedPositionBookId !== bookId ||
+      this.lastSavedPositionSection !== u.section ||
+      now - this.lastSavedPositionMs >= this.positionSaveThrottleMs;
+    if (shouldWriteNow) {
+      this.writeUtterancePositionNow(bookId, u, now);
+    }
   }
 
   private handlePlayerEvent(ev: Parameters<Parameters<SpeechPlayer['subscribe']>[0]>[0]): void {
@@ -1266,6 +1363,9 @@ export class ReadAloudController {
       case 'speech-state':
         if (this.pendingVoiceSwitchResume === true && ev.state.status === 'paused') {
           break;
+        }
+        if (ev.state.status === 'paused') {
+          this.flushPendingPositionSave();
         }
         useReadAloudStore.setState({
           status: ev.state.status,
@@ -1333,11 +1433,13 @@ export class ReadAloudController {
 
       case 'sleep-timer':
         if (ev.expired) {
+          this.flushPendingPositionSave();
           useReadAloudStore.setState({ sleepTimer: { mode: 'off' }, status: 'paused' });
         }
         break;
 
       case 'speech-ended':
+        this.flushPendingPositionSave();
         if (ev.reason === 'completed') {
           useReadAloudStore.setState({ status: 'paused', activeWordRange: null });
         }

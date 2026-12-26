@@ -7,7 +7,14 @@ import {
   useState,
   type ReactElement,
 } from 'react';
-import type { BarePageCaptionMode, Bookmark, BookSession, Locator, SectionDoc } from '@minibook/core';
+import type {
+  BarePageCaptionMode,
+  Bookmark,
+  BookSession,
+  Locator,
+  SavedPosition,
+  SectionDoc,
+} from '@minibook/core';
 import { setReaderShortcutActions } from '../app/keymap';
 import {
   measureOpenSheetCoveredHalf,
@@ -142,6 +149,26 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   } | null>(null);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveRef = useRef<{
+    readonly bookId: string;
+    readonly position: Omit<SavedPosition, 'updatedAt'>;
+  } | null>(null);
+
+  const flushPendingPositionSave = useCallback(() => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    void host.state
+      .savePosition(pending.bookId, {
+        ...pending.position,
+        updatedAt: Date.now(),
+      })
+      .catch(() => {});
+  }, [host]);
 
   const flushPendingAnchor = useCallback((): Locator => {
     const pending = pendingAnchorRef.current;
@@ -174,22 +201,48 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       const localOff = Math.max(0, anchorLoc.offset - unit.sectionDoc.unit.start);
       const snippet = unit.sectionDoc.text.text.slice(localOff, localOff + 32);
 
+      pendingSaveRef.current = {
+        bookId,
+        position: {
+          section: anchorLoc.section,
+          offset: anchorLoc.offset,
+          fraction: frac,
+          snippet,
+        },
+      };
+
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
-        void host.state
-          .savePosition(bookId, {
-            section: anchorLoc.section,
-            offset: anchorLoc.offset,
-            fraction: frac,
-            snippet,
-            updatedAt: Date.now(),
-          })
-          .catch(() => {});
+        flushPendingPositionSave();
       }, 450);
     },
-    [host, bookId],
+    [bookId, flushPendingPositionSave],
   );
+
+  useEffect(() => {
+    if (!isReaderScreen) {
+      flushPendingPositionSave();
+    }
+  }, [isReaderScreen, flushPendingPositionSave]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onPageHide = (): void => {
+      flushPendingPositionSave();
+    };
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingPositionSave();
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [flushPendingPositionSave]);
 
   const loadAndShowUnit = useCallback(
     async (
@@ -811,10 +864,7 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       cancelled = true;
       loadSeqRef.current += 1;
       navCursorRef.current = { sectionIndex: 0, unitIndex: 0, inFlight: false };
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
+      flushPendingPositionSave();
       if (prerenderTimerRef.current) {
         clearTimeout(prerenderTimerRef.current);
         prerenderTimerRef.current = null;

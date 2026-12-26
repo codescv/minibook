@@ -370,7 +370,7 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
                   className="mb-icon-btn mb-danger-text"
                   onClick={() => {
                     if (raActive && raBookId === infoBook.id) {
-                      readAloud.stop();
+                      readAloud.stop({ persistPosition: false });
                     }
                     void host.library.remove(infoBook.id).then(() => {
                       useRouteStore.getState().closeSheetWithRefresh(undefined, () => {

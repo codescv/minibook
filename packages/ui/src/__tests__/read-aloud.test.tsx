@@ -1471,4 +1471,92 @@ describe('ReadAloudController, Single-Book Rule, 8s Fallback & RefreshController
     ctl2.dispose();
     g2p2.dispose();
   }, 15_000);
+
+  it('throttles per-utterance savePosition during continuous Read Aloud and flushes on section change, pause, seek, visibilitychange/pagehide, and stop', async () => {
+    vi.useFakeTimers();
+    try {
+      const host = createMockPlatformHost();
+      const savedOffsets: Array<{ section: number; offset: number }> = [];
+      const origSave = host.state.savePosition.bind(host.state);
+      host.state.savePosition = async (bookId, pos) => {
+        savedOffsets.push({ section: pos.section, offset: pos.offset });
+        return origSave(bookId, pos);
+      };
+
+      const player = createMockSpeechPlayer();
+      const ctl = new ReadAloudController({
+        host,
+        player,
+        getSettings: () => DEFAULT_APP_SETTINGS,
+        getIsEink: () => false,
+        positionSaveThrottleMs: 12_000,
+      });
+
+      await ctl.start({
+        bookId: 'b_dickens',
+        startLocator: { section: 0, offset: 0 },
+      });
+      // Initial utterance start saves immediately (1 write)
+      expect(savedOffsets).toHaveLength(1);
+      const sec0Queue = player.getQueue().filter((u) => u.section === 0);
+      expect(sec0Queue.length).toBeGreaterThanOrEqual(4);
+
+      // Advance 3 consecutive sentences within the same section inside the 12s window -> throttled (still 1 write!)
+      vi.advanceTimersByTime(2_000);
+      player.advanceToNextUtterance();
+      vi.advanceTimersByTime(2_000);
+      player.advanceToNextUtterance();
+      expect(savedOffsets).toHaveLength(1);
+
+      // Pausing flushes the pending latest utterance immediately!
+      ctl.togglePlayPause();
+      expect(savedOffsets).toHaveLength(2);
+      expect(savedOffsets[1]?.offset).toBe(useReadAloudStore.getState().activeUtterance?.start);
+
+      // Resume & advance another sentence within 12s -> throttled, then document visibilitychange -> hidden flushes it!
+      ctl.togglePlayPause();
+      vi.advanceTimersByTime(2_000);
+      player.advanceToNextUtterance();
+      expect(savedOffsets).toHaveLength(2);
+
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+      } finally {
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+        else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      }
+      expect(savedOffsets).toHaveLength(3);
+      expect(savedOffsets[2]?.offset).toBe(useReadAloudStore.getState().activeUtterance?.start);
+
+      // Crossing into section 1 flushes immediately even inside the 12s window!
+      const sec1First = player.getQueue().find((u) => u.section === 1)!;
+      vi.advanceTimersByTime(1_000);
+      player.seekTo(sec1First.id);
+      expect(savedOffsets).toHaveLength(4);
+      expect(savedOffsets[3]).toEqual({ section: 1, offset: sec1First.start });
+
+      // Advancing past 12s throttle window flushes on utterance-start
+      vi.advanceTimersByTime(12_500);
+      player.advanceToNextUtterance();
+      expect(savedOffsets).toHaveLength(5);
+
+      // Next sentence within 12s is throttled, then pagehide flushes it
+      vi.advanceTimersByTime(1_000);
+      player.advanceToNextUtterance();
+      expect(savedOffsets).toHaveLength(5);
+      window.dispatchEvent(new Event('pagehide'));
+      expect(savedOffsets).toHaveLength(6);
+
+      // stop({ persistPosition: false }) does NOT emit a doomed savePosition call (delete-book safety)
+      const countBeforeDeleteStop = savedOffsets.length;
+      ctl.stop({ persistPosition: false });
+      expect(savedOffsets).toHaveLength(countBeforeDeleteStop);
+
+      ctl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

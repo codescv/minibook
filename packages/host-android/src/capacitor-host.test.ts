@@ -41,7 +41,11 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
   readonly pendingImports: NativePickedFile[] = [];
   readonly pickedFiles: NativePickedFile[] = [];
   readonly fsReadCalls: Array<{ path: string; offset: number; length: number }> = [];
+  readonly fsListCalls: string[] = [];
+  readonly fsWriteCalls: string[] = [];
   readonly sharedFiles: Array<{ path: string; title?: string; mimeType?: string }> = [];
+  fsReadDelayMs = 0;
+  fsWriteDelayMs = 0;
   readonly speechLog: string[] = [];
   keepScreenOnCalls: boolean[] = [];
   immersiveCalls: boolean[] = [];
@@ -94,6 +98,9 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
     }
     const p = this.normalize(opts.path);
     this.fsReadCalls.push({ path: p, offset: opts.offset, length: opts.length });
+    if (this.fsReadDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.fsReadDelayMs));
+    }
     const data = this.files.get(p);
     if (!data) throw new Error(`File not found: ${p}`);
     if (opts.offset >= data.byteLength) {
@@ -105,6 +112,10 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
 
   async fsWriteAtomic(opts: { path: string; text?: string; base64?: string }) {
     const p = this.normalize(opts.path);
+    this.fsWriteCalls.push(p);
+    if (this.fsWriteDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.fsWriteDelayMs));
+    }
     const bytes =
       opts.text !== undefined
         ? new TextEncoder().encode(opts.text)
@@ -130,6 +141,7 @@ class InMemoryNativeBridge implements MiniBookNativeBridge {
 
   async fsList(opts: { path: string }): Promise<{ entries: NativeFsEntry[] }> {
     const prefix = this.normalize(opts.path);
+    this.fsListCalls.push(prefix);
     const dirPrefix = prefix ? `${prefix}/` : '';
     const seenDirs = new Set<string>();
     const entries: NativeFsEntry[] = [];
@@ -1246,5 +1258,235 @@ describe('@minibook/host-android PluginByteSource, FileLibraryStore & CapacitorP
     });
     expect(instRes.installerLaunched).toBe(true);
     expect(bridge.installApkCalls).toEqual(['/cache/updates/minibook-0.2.17.apk']);
+  });
+
+  it('isolates bookmarks in bookmarks.json, migrates legacy state.json.bookmarks, and prevents concurrent savePosition or stale native SpeechJournal from losing/reviving bookmarks', async () => {
+    const bridge = new InMemoryNativeBridge();
+    const plugin = wrapNativeBridge(bridge);
+    const host = createCapacitorPlatformHost({
+      plugin,
+      platform: 'ios',
+      fetchImpl: null,
+    });
+
+    // Seed a legacy book with bookmarks ONLY inside state.json (no bookmarks.json yet)
+    const raw = new TextEncoder().encode('Legacy book body text for bookmark migration.');
+    const ticket = await host.library.beginImport({
+      name: 'legacy-bm.txt',
+      size: raw.byteLength,
+      bytes: memoryByteSource(raw),
+    });
+    const book = await host.library.commitImport(ticket, makeSampleInspected());
+    // Simulate pre-OTA disk layout: remove bookmarks.json and put a legacy bookmark in state.json
+    bridge.files.delete(`books/${book.id}/bookmarks.json`);
+    const legacyBookmark = {
+      id: 'bm_legacy_1',
+      bookId: book.id,
+      section: 0,
+      offset: 10,
+      fraction: 0.1,
+      label: 'Legacy note',
+      createdAt: 1_700_000_000_000,
+    };
+    bridge.files.set(
+      `books/${book.id}/state.json`,
+      new TextEncoder().encode(
+        JSON.stringify({
+          position: { section: 0, offset: 5, fraction: 0.05, snippet: 'Leg', updatedAt: 1_700_000_000_000 },
+          bookmarks: [legacyBookmark],
+        }),
+      ),
+    );
+
+    // Re-create host so in-memory caches start cold (exact post-OTA cold boot)
+    const otaHost = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'ios',
+      fetchImpl: null,
+    });
+
+    // 1. First read falls back to legacy state.json.bookmarks
+    expect((await otaHost.state.listBookmarks(book.id)).map((b) => b.id)).toEqual(['bm_legacy_1']);
+
+    // 2. Concurrent savePosition + addBookmark under async I/O jitter preserves BOTH legacy & new bookmark
+    bridge.fsReadDelayMs = 4;
+    bridge.fsWriteDelayMs = 4;
+    const [, added] = await Promise.all([
+      otaHost.state.savePosition(book.id, {
+        section: 0,
+        offset: 50,
+        fraction: 0.5,
+        snippet: 'mid',
+        updatedAt: 1_780_000_000_000,
+      }),
+      otaHost.state.addBookmark(book.id, {
+        section: 0,
+        offset: 80,
+        fraction: 0.8,
+        label: 'New note',
+      }),
+      otaHost.state.savePosition(book.id, {
+        section: 0,
+        offset: 60,
+        fraction: 0.6,
+        snippet: 'mid2',
+        updatedAt: 1_780_000_001_000,
+      }),
+    ]);
+    bridge.fsReadDelayMs = 0;
+    bridge.fsWriteDelayMs = 0;
+
+    expect(bridge.files.has(`books/${book.id}/bookmarks.json`)).toBe(true);
+    const afterAdd = await otaHost.state.listBookmarks(book.id);
+    expect(afterAdd.map((b) => b.id)).toEqual(['bm_legacy_1', added.id]);
+
+    // 3. Remove legacy bookmark, then simulate an un-updated native binary's SpeechJournal
+    //    overwriting state.json with stale bookmarks: deleted bookmark MUST NOT revive!
+    await otaHost.state.removeBookmark(book.id, 'bm_legacy_1');
+    bridge.files.set(
+      `books/${book.id}/state.json`,
+      new TextEncoder().encode(
+        JSON.stringify({
+          position: { section: 0, offset: 65, fraction: 0.6, snippet: 'native', updatedAt: 1_780_000_002_000 },
+          bookmarks: [legacyBookmark],
+        }),
+      ),
+    );
+    const afterNativeRewrite = await otaHost.state.listBookmarks(book.id);
+    expect(afterNativeRewrite.map((b) => b.id)).toEqual([added.id]);
+
+    // Removing the last bookmark writes empty bookmarks.json and STILL never falls back to stale state.json!
+    await otaHost.state.removeBookmark(book.id, added.id);
+    expect(await otaHost.state.listBookmarks(book.id)).toEqual([]);
+  });
+
+  it('serializes concurrent savePosition + setFinished(true) without clobbering finished, and avoids O(N) library scans or index.json rewrites on savePosition', async () => {
+    const bridge = new InMemoryNativeBridge();
+    const host = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'android',
+      fetchImpl: null,
+    });
+
+    // Import 3 books so any O(N) scan would touch books/
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const raw = new TextEncoder().encode(`Book payload ${i}`);
+      const t = await host.library.beginImport({
+        name: `book-${i}.txt`,
+        size: raw.byteLength,
+        bytes: memoryByteSource(raw),
+      });
+      const b = await host.library.commitImport(t, {
+        ...makeSampleInspected(),
+        meta: { ...makeSampleInspected().meta, title: `Book ${i}` },
+      });
+      ids.push(b.id);
+    }
+    const targetId = ids[0]!;
+
+    // Race savePosition and setFinished(true) concurrently under async bridge delays
+    bridge.fsReadDelayMs = 4;
+    bridge.fsWriteDelayMs = 4;
+    bridge.fsListCalls.length = 0;
+    bridge.fsWriteCalls.length = 0;
+
+    await Promise.all([
+      host.state.savePosition(targetId, {
+        section: 0,
+        offset: 90,
+        fraction: 0.9,
+        snippet: 'almost done',
+        updatedAt: 1_790_000_000_000,
+      }),
+      host.library.setFinished(targetId, true),
+      host.state.savePosition(targetId, {
+        section: 0,
+        offset: 100,
+        fraction: 1.0,
+        snippet: 'done',
+        updatedAt: 1_790_000_005_000,
+      }),
+    ]);
+
+    bridge.fsReadDelayMs = 0;
+    bridge.fsWriteDelayMs = 0;
+
+    // finished: true MUST survive in BOTH index.json and library.json!
+    const detail = await host.library.get(targetId);
+    expect(detail?.finished).toBe(true);
+    expect(detail?.openedAt).toBe(1_790_000_005_000);
+    expect(detail?.fraction).toBe(1.0);
+    const list = await host.library.list();
+    const listEntry = list.find((b) => b.id === targetId);
+    expect(listEntry?.finished).toBe(true);
+    expect(listEntry?.openedAt).toBe(1_790_000_005_000);
+    expect(listEntry?.fraction).toBe(1.0);
+
+    // Pure steady-state savePosition MUST NOT call fs.list('books') and MUST NOT rewrite books/<id>/index.json!
+    bridge.fsListCalls.length = 0;
+    bridge.fsWriteCalls.length = 0;
+    await host.state.savePosition(targetId, {
+      section: 0,
+      offset: 95,
+      fraction: 0.95,
+      snippet: 'steady',
+      updatedAt: 1_790_000_009_000,
+    });
+    expect(bridge.fsListCalls).not.toContain('books');
+    expect(bridge.fsWriteCalls).not.toContain(`books/${targetId}/index.json`);
+    expect(bridge.fsWriteCalls).toContain(`books/${targetId}/state.json`);
+    expect(bridge.fsWriteCalls).toContain('library.json');
+
+    // Corrupt library.json still rebuilds with effective openedAt = max(rec.openedAt, state.position.updatedAt)
+    bridge.files.set('library.json', new TextEncoder().encode('not-json'));
+    const rebuilt = await host.library.list();
+    expect(rebuilt.find((b) => b.id === targetId)?.openedAt).toBe(1_790_000_009_000);
+    expect(rebuilt.find((b) => b.id === targetId)?.finished).toBe(true);
+  });
+
+  it('guards remove(bookId) racing with savePosition, markOpened, setFinished, and addBookmark so deleted book state never resurrects', async () => {
+    const bridge = new InMemoryNativeBridge();
+    const host = createCapacitorPlatformHost({
+      plugin: wrapNativeBridge(bridge),
+      platform: 'android',
+      fetchImpl: null,
+    });
+
+    const raw = new TextEncoder().encode('Book to be deleted during playback.');
+    const t = await host.library.beginImport({
+      name: 'delete-race.txt',
+      size: raw.byteLength,
+      bytes: memoryByteSource(raw),
+    });
+    const book = await host.library.commitImport(t, makeSampleInspected());
+
+    bridge.fsReadDelayMs = 3;
+    bridge.fsWriteDelayMs = 3;
+    await Promise.all([
+      host.library.remove(book.id),
+      host.state.savePosition(book.id, {
+        section: 0,
+        offset: 42,
+        fraction: 0.42,
+        snippet: 'in-flight stop',
+        updatedAt: 1_800_000_000_000,
+      }),
+      host.library.markOpened!(book.id, 1_800_000_000_100),
+      host.library.setFinished(book.id, true),
+      host.state.addBookmark(book.id, {
+        section: 0,
+        offset: 12,
+        fraction: 0.12,
+        label: 'late bookmark',
+      }),
+    ]);
+    bridge.fsReadDelayMs = 0;
+    bridge.fsWriteDelayMs = 0;
+
+    // ZERO files under books/<id>/ may exist and library.json must NOT contain a ghost entry!
+    const strayFiles = [...bridge.files.keys()].filter((k) => k.startsWith(`books/${book.id}/`));
+    expect(strayFiles).toEqual([]);
+    expect((await host.library.list()).some((b) => b.id === book.id)).toBe(false);
   });
 });

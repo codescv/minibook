@@ -430,7 +430,16 @@ public class ReadAloudService extends MediaSessionService {
         if (ttsBackend != null) {
             ttsBackend.shutdown();
         }
+        if (speechJournal != null) {
+            speechJournal.shutdown();
+        }
         super.onDestroy();
+    }
+
+    public void flushSpeechJournal() {
+        if (speechJournal != null) {
+            speechJournal.flush();
+        }
     }
 
     public ReadAloudQueueEngine getQueueEngine() {

@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Bounded random-access reads (`<= 1 MiB`), canonical path-traversal jail, and atomic
@@ -22,8 +23,38 @@ import java.util.List;
  */
 public final class AtomicFiles {
     public static final int MAX_READ_BYTES = 1_048_576; // 1 MiB
+    private static final ConcurrentHashMap<String, Object> PATH_LOCKS = new ConcurrentHashMap<>();
 
     private AtomicFiles() {}
+
+    /**
+     * Returns a shared reentrant monitor for a canonical target inside `baseRoot`.
+     * All paths at or beneath `<baseRoot>/books/<bookId>` share the per-book lock
+     * `<canonicalBaseRoot>/books/<bookId>` so recursive book removal (`books/<bookId>`)
+     * serializes cleanly with `state.json`, `index.json`, and `SpeechJournal` RMW ops.
+     */
+    public static Object lockForPath(File baseRoot, File canonicalTarget) {
+        return PATH_LOCKS.computeIfAbsent(lockKeyFor(baseRoot, canonicalTarget), k -> new Object());
+    }
+
+    static String lockKeyFor(File baseRoot, File canonicalTarget) {
+        try {
+            String rootPath = baseRoot.getCanonicalPath();
+            String targetPath = canonicalTarget.getCanonicalPath();
+            String booksPrefix = rootPath + File.separator + "books" + File.separator;
+            if (targetPath.startsWith(booksPrefix)) {
+                String rest = targetPath.substring(booksPrefix.length());
+                int sep = rest.indexOf(File.separatorChar);
+                String bookId = sep >= 0 ? rest.substring(0, sep) : rest;
+                if (!bookId.isEmpty()) {
+                    return booksPrefix + bookId;
+                }
+            }
+            return targetPath;
+        } catch (IOException e) {
+            return canonicalTarget.getAbsolutePath();
+        }
+    }
 
     public static final class BoundedReadResult {
         public final byte[] bytes;
@@ -118,32 +149,36 @@ public final class AtomicFiles {
         }
 
         File target = resolveInJail(baseRoot, relativePath, false);
-        if (!target.exists() || !target.isFile()) {
-            throw new FileNotFoundException("File not found: " + relativePath);
-        }
+        synchronized (lockForPath(baseRoot, target)) {
+            if (!target.exists() || !target.isFile()) {
+                throw new FileNotFoundException("File not found: " + relativePath);
+            }
 
-        try (RandomAccessFile raf = new RandomAccessFile(target, "r")) {
-            long fileLen = raf.length();
-            if (offset >= fileLen) {
-                return new BoundedReadResult(new byte[0], 0);
+            try (RandomAccessFile raf = new RandomAccessFile(target, "r")) {
+                long fileLen = raf.length();
+                if (offset >= fileLen) {
+                    return new BoundedReadResult(new byte[0], 0);
+                }
+                int toRead = (int) Math.min((long) length, fileLen - offset);
+                byte[] buffer = new byte[toRead];
+                raf.seek(offset);
+                int total = 0;
+                while (total < toRead) {
+                    int n = raf.read(buffer, total, toRead - total);
+                    if (n < 0) break;
+                    total += n;
+                }
+                byte[] exact = total == buffer.length ? buffer : Arrays.copyOf(buffer, total);
+                return new BoundedReadResult(exact, total);
             }
-            int toRead = (int) Math.min((long) length, fileLen - offset);
-            byte[] buffer = new byte[toRead];
-            raf.seek(offset);
-            int total = 0;
-            while (total < toRead) {
-                int n = raf.read(buffer, total, toRead - total);
-                if (n < 0) break;
-                total += n;
-            }
-            byte[] exact = total == buffer.length ? buffer : Arrays.copyOf(buffer, total);
-            return new BoundedReadResult(exact, total);
         }
     }
 
     public static void writeAtomic(File baseRoot, String relativePath, byte[] data) throws IOException {
         File target = resolveInJail(baseRoot, relativePath, false);
-        writeAtomicFile(target, data);
+        synchronized (lockForPath(baseRoot, target)) {
+            writeAtomicFile(target, data);
+        }
     }
 
     public static void writeAtomicFile(File target, byte[] data) throws IOException {
@@ -236,15 +271,17 @@ public final class AtomicFiles {
 
     public static void append(File baseRoot, String relativePath, byte[] data) throws IOException {
         File target = resolveInJail(baseRoot, relativePath, false);
-        File parent = target.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
-            throw new IOException("Failed to create parent directory: " + parent);
-        }
-        try (FileOutputStream fos = new FileOutputStream(target, true)) {
-            if (data.length > 0) {
-                fos.write(data);
-                fos.flush();
-                fos.getFD().sync();
+        synchronized (lockForPath(baseRoot, target)) {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+                throw new IOException("Failed to create parent directory: " + parent);
+            }
+            try (FileOutputStream fos = new FileOutputStream(target, true)) {
+                if (data.length > 0) {
+                    fos.write(data);
+                    fos.flush();
+                    fos.getFD().sync();
+                }
             }
         }
     }
@@ -281,7 +318,9 @@ public final class AtomicFiles {
 
     public static void remove(File baseRoot, String relativePath) throws IOException {
         File target = resolveInJail(baseRoot, relativePath, false);
-        deleteRecursively(target);
+        synchronized (lockForPath(baseRoot, target)) {
+            deleteRecursively(target);
+        }
     }
 
     public static void deleteRecursively(File file) {
@@ -300,10 +339,12 @@ public final class AtomicFiles {
 
     public static Stat stat(File baseRoot, String relativePath) throws IOException {
         File target = resolveInJail(baseRoot, relativePath, true);
-        if (!target.exists()) {
-            return new Stat(false, 0L, 0L, false);
+        synchronized (lockForPath(baseRoot, target)) {
+            if (!target.exists()) {
+                return new Stat(false, 0L, 0L, false);
+            }
+            boolean isDir = target.isDirectory();
+            return new Stat(true, isDir ? 0L : target.length(), target.lastModified(), isDir);
         }
-        boolean isDir = target.isDirectory();
-        return new Stat(true, isDir ? 0L : target.length(), target.lastModified(), isDir);
     }
 }

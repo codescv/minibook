@@ -1473,8 +1473,11 @@ public class MiniBookPlugin extends Plugin {
     @PluginMethod
     public void speechReadJournal(PluginCall call) {
         ioPool.execute(() -> {
-            SpeechJournal journal = new SpeechJournal(getMiniBookDataRoot());
-            SpeechJournal.Checkpoint cp = journal.readCheckpoint();
+            ReadAloudService svc = ReadAloudService.peekInstance();
+            if (svc != null) {
+                svc.flushSpeechJournal();
+            }
+            SpeechJournal.Checkpoint cp = SpeechJournal.readCheckpoint(getMiniBookDataRoot());
             JSObject out = new JSObject();
             if (cp == null) {
                 out.put("checkpoint", JSONObject.NULL);

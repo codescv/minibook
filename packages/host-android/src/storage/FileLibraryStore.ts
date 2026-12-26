@@ -7,11 +7,12 @@
  *     - iOS: `<Documents>/` (`Files -> On My iPhone -> Books`)
  *     - Android: `Android/media/dev.minibook.app/Books/` + `MiniBookDocumentsProvider` (`Files -> Books`)
  *   - Internal metadata & derived streams (`MiniBookData/`):
- *     - `library.json` (derived summary list; rebuilt automatically from `books/<id>/index.json` if missing/corrupt)
+ *     - `library.json` (derived summary list; updated incrementally on mutations, rebuilt from `books/<id>/index.json` only if missing/corrupt)
  *     - `settings.json`
  *     - `books/<id>/cover.<ext>`
  *     - `books/<id>/index.json` (`PersistedBookIndexFile`)
- *     - `books/<id>/state.json` (`PersistedBookStateFile` — shared with native `SpeechJournal`)
+ *     - `books/<id>/state.json` (`PersistedBookStateFile` — position shared with native `SpeechJournal`)
+ *     - `books/<id>/bookmarks.json` (`PersistedBookmarksFile` — authoritative bookmarks, isolated from `state.json` so native `SpeechJournal` can never clobber bookmarks)
  *     - `books/<id>/text.bin` (optional derived stream for MOBI/KF8 or transcoded TXT)
  *     - `tmp/` (import staging)
  */
@@ -64,6 +65,18 @@ export interface PersistedBookStateFile {
   readonly bookmarks: readonly Bookmark[];
 }
 
+export interface PersistedBookmarksFile {
+  readonly bookmarks: readonly Bookmark[];
+}
+
+interface LibraryJsonEntry extends LibraryBook {
+  readonly fileExt?: string;
+  readonly bookPath?: string;
+  readonly aliasPaths?: readonly string[];
+  readonly derivedTextSize?: number;
+  readonly coverExt?: string | null;
+}
+
 export interface CachedBookPaths {
   readonly bookPath: string;
   readonly size: number;
@@ -102,13 +115,89 @@ function resolvePersistedBookPath(rec: {
     : `books/${rec.id}/book.${rec.fileExt}`;
 }
 
+function clampFraction(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : 0;
+}
+
+function effectiveOpenedAt(
+  recOpenedAt: EpochMs | null | undefined,
+  posUpdatedAt: EpochMs | null | undefined,
+): EpochMs | null {
+  const hasRec = typeof recOpenedAt === 'number' && Number.isFinite(recOpenedAt);
+  const hasPos =
+    typeof posUpdatedAt === 'number' && Number.isFinite(posUpdatedAt) && posUpdatedAt > 0;
+  if (hasRec && hasPos) return Math.max(recOpenedAt, posUpdatedAt);
+  if (hasRec) return recOpenedAt;
+  if (hasPos) return posUpdatedAt;
+  return null;
+}
+
+function sortLibraryEntries<T extends { readonly openedAt: EpochMs | null; readonly addedAt: EpochMs }>(
+  entries: T[],
+): T[] {
+  entries.sort((a, b) => {
+    const ta = a.openedAt ?? a.addedAt;
+    const tb = b.openedAt ?? b.addedAt;
+    if (tb !== ta) return tb - ta;
+    return b.addedAt - a.addedAt;
+  });
+  return entries;
+}
+
 export class FileLibraryStore {
   private readonly plugin: MiniBookPlugin;
   private readonly pathMeta = new Map<BookId, CachedBookPaths>();
+  private readonly bookmarksMigrated = new Set<BookId>();
+  private readonly bookLocks = new Map<BookId, Promise<void>>();
+  private libraryLock: Promise<void> = Promise.resolve();
+  private settingsLock: Promise<void> = Promise.resolve();
   private legacyMigrationDone: Promise<void> | null = null;
 
   constructor(plugin: MiniBookPlugin) {
     this.plugin = plugin;
+  }
+
+  /**
+   * Serializes all mutations and linearizable reads for a single book.
+   * Lock ordering invariant: ALWAYS acquire `withBookLock` BEFORE `withLibraryLock`, never vice versa.
+   */
+  private withBookLock<T>(bookId: BookId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.bookLocks.get(bookId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.bookLocks.set(bookId, chained);
+
+    return prev.then(fn).finally(() => {
+      release();
+      if (this.bookLocks.get(bookId) === chained) {
+        this.bookLocks.delete(bookId);
+      }
+    });
+  }
+
+  private withLibraryLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.libraryLock;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.libraryLock = prev.then(() => next);
+    return prev.then(fn).finally(() => release());
+  }
+
+  private withSettingsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.settingsLock;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.settingsLock = prev.then(() => next);
+    return prev.then(fn).finally(() => release());
   }
 
   getCachedPaths(bookId: BookId): CachedBookPaths | undefined {
@@ -117,6 +206,13 @@ export class FileLibraryStore {
 
   coverUrl(bookId: BookId): string | null {
     return this.pathMeta.get(bookId)?.coverUrl ?? null;
+  }
+
+  private async bookIndexExistsUnlocked(bookId: BookId): Promise<boolean> {
+    const st = await this.plugin.fs
+      .stat({ path: `books/${bookId}/index.json` })
+      .catch(() => ({ exists: false } as const));
+    return Boolean(st.exists && !st.isDirectory);
   }
 
   private async readJsonFile<T>(path: string): Promise<T | null> {
@@ -176,7 +272,11 @@ export class FileLibraryStore {
     });
   }
 
-  private toLibraryBook(rec: PersistedBookIndexFile, fraction: number): LibraryBook {
+  private toLibraryBook(
+    rec: PersistedBookIndexFile,
+    fraction: number,
+    openedAtOverride?: EpochMs | null,
+  ): LibraryBook {
     return {
       id: rec.id,
       title: rec.meta.title || rec.fileName,
@@ -188,9 +288,24 @@ export class FileLibraryStore {
       hasCover: rec.hasCover,
       coverMime: rec.coverMime,
       addedAt: rec.addedAt,
-      openedAt: rec.openedAt,
+      openedAt: openedAtOverride !== undefined ? openedAtOverride : rec.openedAt,
       finished: rec.finished,
-      fraction,
+      fraction: clampFraction(fraction),
+    };
+  }
+
+  private toWireLibraryEntry(
+    rec: PersistedBookIndexFile,
+    fraction: number,
+    openedAtOverride?: EpochMs | null,
+  ): LibraryJsonEntry {
+    return {
+      ...this.toLibraryBook(rec, fraction, openedAtOverride),
+      fileExt: rec.fileExt,
+      bookPath: resolvePersistedBookPath(rec),
+      ...(rec.aliasPaths && rec.aliasPaths.length > 0 ? { aliasPaths: rec.aliasPaths } : {}),
+      derivedTextSize: rec.derivedTextSize,
+      coverExt: rec.coverExt,
     };
   }
 
@@ -207,44 +322,48 @@ export class FileLibraryStore {
         let migratedAny = false;
         for (const entry of entries) {
           if (!entry.isDirectory) continue;
-          const indexPath = `books/${entry.name}/index.json`;
-          try {
-            const rec = await this.readJsonFile<PersistedBookIndexFile>(indexPath);
-            if (!rec || !rec.id) continue;
-            const curPath = resolvePersistedBookPath(rec);
-            if (!curPath.startsWith('books/')) continue;
+          const migrated = await this.withBookLock(entry.name, async () => {
+            const indexPath = `books/${entry.name}/index.json`;
+            try {
+              const rec = await this.readJsonFile<PersistedBookIndexFile>(indexPath);
+              if (!rec || !rec.id) return false;
+              const curPath = resolvePersistedBookPath(rec);
+              if (!curPath.startsWith('books/')) return false;
 
-            const st = await this.plugin.fs
-              .stat({ path: curPath })
-              .catch(() => ({ exists: false } as const));
-            if (!st.exists || st.isDirectory) continue;
+              const st = await this.plugin.fs
+                .stat({ path: curPath })
+                .catch(() => ({ exists: false } as const));
+              if (!st.exists || st.isDirectory) return false;
 
-            const preferredName = sanitizeReadableBookFileName(
-              rec.meta.title || rec.fileName,
-              rec.fileExt,
-            );
-            const adopted = await this.plugin.import.adopt({
-              tempPath: curPath,
-              bookId: rec.id,
-              ext: rec.fileExt,
-              preferredName,
-            });
-            if (adopted.path && adopted.path !== curPath) {
-              const updatedRec: PersistedBookIndexFile = {
-                ...rec,
-                bookPath: adopted.path,
-                size: adopted.size || rec.size,
-              };
-              await this.writeJsonFile(indexPath, updatedRec);
-              await this.rememberBookFiles(updatedRec);
-              migratedAny = true;
+              const preferredName = sanitizeReadableBookFileName(
+                rec.meta.title || rec.fileName,
+                rec.fileExt,
+              );
+              const adopted = await this.plugin.import.adopt({
+                tempPath: curPath,
+                bookId: rec.id,
+                ext: rec.fileExt,
+                preferredName,
+              });
+              if (adopted.path && adopted.path !== curPath) {
+                const updatedRec: PersistedBookIndexFile = {
+                  ...rec,
+                  bookPath: adopted.path,
+                  size: adopted.size || rec.size,
+                };
+                await this.writeJsonFile(indexPath, updatedRec);
+                await this.rememberBookFiles(updatedRec);
+                return true;
+              }
+            } catch {
+              // Skip non-migratable book folder safely
             }
-          } catch {
-            // Skip non-migratable book folder safely
-          }
+            return false;
+          });
+          if (migrated) migratedAny = true;
         }
         if (migratedAny) {
-          await this.rebuildLibraryIndexInternal();
+          await this.withLibraryLock(() => this.rebuildLibraryIndexUnlocked());
         }
       } catch {
         // Ignore top-level scan error
@@ -253,26 +372,102 @@ export class FileLibraryStore {
     return this.legacyMigrationDone;
   }
 
+  private async readValidLibraryJsonUnlocked(): Promise<LibraryJsonEntry[] | null> {
+    try {
+      const cached = await this.readJsonFile<LibraryJsonEntry[]>('library.json');
+      if (!Array.isArray(cached)) return null;
+      return cached.filter(
+        (item): item is LibraryJsonEntry =>
+          Boolean(item && typeof item === 'object' && typeof item.id === 'string' && item.id),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Incrementally updates a single book entry in `library.json`, falling back to
+   * `rebuildLibraryIndexUnlocked()` only when `library.json` is missing or corrupt.
+   * Must be called while holding `withBookLock(bookId)` (if mutating book state) and acquires `withLibraryLock`.
+   */
+  private async upsertLibraryEntry(
+    rec: PersistedBookIndexFile,
+    stateOverride?: PersistedBookStateFile,
+  ): Promise<void> {
+    const state = stateOverride ?? (await this.readStateFileUnlocked(rec.id));
+    const effOpenedAt = effectiveOpenedAt(rec.openedAt, state.position?.updatedAt);
+    const nextEntry = this.toWireLibraryEntry(rec, state.position?.fraction ?? 0, effOpenedAt);
+
+    await this.withLibraryLock(async () => {
+      const entries = await this.readValidLibraryJsonUnlocked();
+      if (!entries) {
+        await this.rebuildLibraryIndexUnlocked();
+        return;
+      }
+      const nextList = entries.filter((e) => e.id !== rec.id);
+      nextList.push(nextEntry);
+      sortLibraryEntries(nextList);
+      await this.writeJsonFile('library.json', nextList);
+    });
+  }
+
+  private async removeLibraryEntry(bookId: BookId): Promise<void> {
+    await this.withLibraryLock(async () => {
+      const entries = await this.readValidLibraryJsonUnlocked();
+      if (!entries) {
+        await this.rebuildLibraryIndexUnlocked();
+        return;
+      }
+      const nextList = entries.filter((e) => e.id !== bookId);
+      await this.writeJsonFile('library.json', nextList);
+    });
+  }
+
+  private async patchLibraryEntryPosition(bookId: BookId, pos: SavedPosition): Promise<void> {
+    const posUpdatedAt =
+      typeof pos.updatedAt === 'number' && Number.isFinite(pos.updatedAt) && pos.updatedAt > 0
+        ? pos.updatedAt
+        : Date.now();
+    const nextFraction = clampFraction(pos.fraction);
+
+    await this.withLibraryLock(async () => {
+      const entries = await this.readValidLibraryJsonUnlocked();
+      if (!entries) {
+        await this.rebuildLibraryIndexUnlocked();
+        return;
+      }
+      const idx = entries.findIndex((e) => e.id === bookId);
+      if (idx >= 0) {
+        const cur = entries[idx]!;
+        entries[idx] = {
+          ...cur,
+          openedAt: effectiveOpenedAt(cur.openedAt, posUpdatedAt),
+          fraction: nextFraction,
+        };
+        sortLibraryEntries(entries);
+        await this.writeJsonFile('library.json', entries);
+        return;
+      }
+      // Book exists on disk (caller verified index.json) but was absent from library.json: O(1) insert.
+      const rec = await this.readJsonFile<PersistedBookIndexFile>(
+        `books/${bookId}/index.json`,
+      ).catch(() => null);
+      if (!rec) return;
+      entries.push(
+        this.toWireLibraryEntry(rec, nextFraction, effectiveOpenedAt(rec.openedAt, posUpdatedAt)),
+      );
+      sortLibraryEntries(entries);
+      await this.writeJsonFile('library.json', entries);
+    });
+  }
+
   async list(): Promise<LibraryBook[]> {
     await this.ensureLegacyBooksMigrated();
-    try {
-      const cached = await this.readJsonFile<
-        ReadonlyArray<
-          LibraryBook & {
-            readonly fileExt?: string;
-            readonly bookPath?: string;
-            readonly aliasPaths?: readonly string[];
-            readonly derivedTextSize?: number;
-            readonly coverExt?: string | null;
-          }
-        >
-      >('library.json');
-      if (Array.isArray(cached)) {
+    return this.withLibraryLock(async () => {
+      const cached = await this.readValidLibraryJsonUnlocked();
+      if (cached) {
         const normalized: LibraryBook[] = [];
         for (const item of cached) {
-          if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) {
-            continue;
-          }
           if (!this.pathMeta.has(item.id) && (item.bookPath || item.fileExt)) {
             let coverUrl: string | null = null;
             if (item.hasCover && item.coverExt) {
@@ -312,19 +507,14 @@ export class FileLibraryStore {
                   (a): a is string => typeof a === 'string',
                 )
               : [],
-            fraction:
-              typeof clean.fraction === 'number' && Number.isFinite(clean.fraction)
-                ? Math.max(0, Math.min(1, clean.fraction))
-                : 0,
+            fraction: clampFraction(clean.fraction),
             finished: Boolean(clean.finished),
           });
         }
         return normalized;
       }
-    } catch {
-      // Corrupt or missing library.json -> rebuild below
-    }
-    return this.rebuildLibraryIndexInternal();
+      return this.rebuildLibraryIndexUnlocked();
+    });
   }
 
   /**
@@ -332,14 +522,15 @@ export class FileLibraryStore {
    */
   async rebuildLibraryIndex(): Promise<LibraryBook[]> {
     await this.ensureLegacyBooksMigrated();
-    return this.rebuildLibraryIndexInternal();
+    return this.withLibraryLock(() => this.rebuildLibraryIndexUnlocked());
   }
 
-  private async rebuildLibraryIndexInternal(): Promise<LibraryBook[]> {
+  private async rebuildLibraryIndexUnlocked(): Promise<LibraryBook[]> {
     const entries = await this.plugin.fs.list({ path: 'books' }).catch(() => []);
     const records: Array<{
       readonly rec: PersistedBookIndexFile;
       readonly fraction: number;
+      readonly openedAt: EpochMs | null;
     }> = [];
 
     for (const entry of entries) {
@@ -348,11 +539,12 @@ export class FileLibraryStore {
       try {
         const rec = await this.readJsonFile<PersistedBookIndexFile>(indexPath);
         if (!rec || !rec.id) continue;
-        const state = await this.readStateFile(rec.id);
+        const state = await this.readStateFileUnlocked(rec.id);
         await this.rememberBookFiles(rec);
         records.push({
           rec,
-          fraction: state.position?.fraction ?? 0,
+          fraction: clampFraction(state.position?.fraction),
+          openedAt: effectiveOpenedAt(rec.openedAt, state.position?.updatedAt),
         });
       } catch {
         // skip unreadable book folder
@@ -360,26 +552,23 @@ export class FileLibraryStore {
     }
 
     records.sort((a, b) => {
-      const ta = a.rec.openedAt ?? a.rec.addedAt;
-      const tb = b.rec.openedAt ?? b.rec.addedAt;
+      const ta = a.openedAt ?? a.rec.addedAt;
+      const tb = b.openedAt ?? b.rec.addedAt;
       if (tb !== ta) return tb - ta;
       return b.rec.addedAt - a.rec.addedAt;
     });
 
-    const wireList = records.map(({ rec, fraction }) => ({
-      ...this.toLibraryBook(rec, fraction),
-      fileExt: rec.fileExt,
-      bookPath: resolvePersistedBookPath(rec),
-      ...(rec.aliasPaths && rec.aliasPaths.length > 0 ? { aliasPaths: rec.aliasPaths } : {}),
-      derivedTextSize: rec.derivedTextSize,
-      coverExt: rec.coverExt,
-    }));
+    const wireList = records.map(({ rec, fraction, openedAt }) =>
+      this.toWireLibraryEntry(rec, fraction, openedAt),
+    );
 
     await this.writeJsonFile('library.json', wireList);
-    return records.map(({ rec, fraction }) => this.toLibraryBook(rec, fraction));
+    return records.map(({ rec, fraction, openedAt }) =>
+      this.toLibraryBook(rec, fraction, openedAt),
+    );
   }
 
-  private async healRenamedBookIfNeeded(
+  private async healRenamedBookIfNeededUnlocked(
     rec: PersistedBookIndexFile,
   ): Promise<PersistedBookIndexFile> {
     const curPath = resolvePersistedBookPath(rec);
@@ -403,7 +592,7 @@ export class FileLibraryStore {
         };
         await this.writeJsonFile(`books/${rec.id}/index.json`, healed);
         await this.rememberBookFiles(healed);
-        await this.rebuildLibraryIndexInternal();
+        await this.upsertLibraryEntry(healed);
         return healed;
       }
     }
@@ -430,7 +619,7 @@ export class FileLibraryStore {
           };
           await this.writeJsonFile(`books/${rec.id}/index.json`, healed);
           await this.rememberBookFiles(healed);
-          await this.rebuildLibraryIndexInternal();
+          await this.upsertLibraryEntry(healed);
           return healed;
         }
       } catch {
@@ -440,19 +629,24 @@ export class FileLibraryStore {
     return rec;
   }
 
-  async get(id: BookId): Promise<LibraryBookDetail | null> {
-    await this.ensureLegacyBooksMigrated();
+  private async getUnlocked(id: BookId): Promise<LibraryBookDetail | null> {
     const rawRec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
       () => null,
     );
     if (!rawRec) return null;
-    const rec = await this.healRenamedBookIfNeeded(rawRec);
+    const rec = await this.healRenamedBookIfNeededUnlocked(rawRec);
     await this.rememberBookFiles(rec);
-    const state = await this.readStateFile(id);
+    const state = await this.readStateFileUnlocked(id);
+    const effOpenedAt = effectiveOpenedAt(rec.openedAt, state.position?.updatedAt);
     return {
-      ...this.toLibraryBook(rec, state.position?.fraction ?? 0),
+      ...this.toLibraryBook(rec, state.position?.fraction ?? 0, effOpenedAt),
       index: rec.index,
     };
+  }
+
+  async get(id: BookId): Promise<LibraryBookDetail | null> {
+    await this.ensureLegacyBooksMigrated();
+    return this.withBookLock(id, () => this.getUnlocked(id));
   }
 
   async commitImport(params: {
@@ -464,177 +658,184 @@ export class FileLibraryStore {
     readonly inspected: InspectedBook;
   }): Promise<LibraryBook> {
     await this.ensureLegacyBooksMigrated();
-    const existing = await this.readJsonFile<PersistedBookIndexFile>(
-      `books/${params.bookId}/index.json`,
-    ).catch(() => null);
+    return this.withBookLock(params.bookId, async () => {
+      const existing = await this.readJsonFile<PersistedBookIndexFile>(
+        `books/${params.bookId}/index.json`,
+      ).catch(() => null);
 
-    if (existing) {
-      const existingBookPath = resolvePersistedBookPath(existing);
-      const isUserBooksSource = params.tempPath.startsWith('userbooks/');
-      if (params.stagedDerivedPath) {
-        await this.plugin.fs.remove({ path: params.stagedDerivedPath }).catch(() => undefined);
-      }
+      if (existing) {
+        const existingBookPath = resolvePersistedBookPath(existing);
+        const isUserBooksSource = params.tempPath.startsWith('userbooks/');
+        if (params.stagedDerivedPath) {
+          await this.plugin.fs.remove({ path: params.stagedDerivedPath }).catch(() => undefined);
+        }
 
-      if (isUserBooksSource) {
-        if (params.tempPath !== existingBookPath) {
-          const [oldSt, newSt] = await Promise.all([
-            this.plugin.fs
-              .stat({ path: existingBookPath })
-              .catch(() => ({ exists: false } as const)),
-            this.plugin.fs
-              .stat({ path: params.tempPath })
-              .catch(() => ({ exists: false } as const)),
-          ]);
-          const prevAliases = (existing.aliasPaths ?? []).filter(
-            (p) => p !== existingBookPath && p !== params.tempPath,
-          );
-          if (!oldSt.exists) {
-            // File was renamed in system Files app -> heal bookPath in place while preserving state & openedAt
-            const healed: PersistedBookIndexFile = {
-              ...existing,
-              fileName: params.fileName,
-              bookPath: params.tempPath,
-              ...(prevAliases.length > 0 ? { aliasPaths: prevAliases } : { aliasPaths: [] }),
-              size:
-                newSt.exists && 'size' in newSt && typeof newSt.size === 'number' && newSt.size > 0
-                  ? newSt.size
-                  : existing.size,
-            };
-            await this.writeJsonFile(`books/${params.bookId}/index.json`, healed);
-            await this.rememberBookFiles(healed);
-            await this.rebuildLibraryIndexInternal();
-          } else if (!(existing.aliasPaths ?? []).includes(params.tempPath)) {
-            const withAlias: PersistedBookIndexFile = {
-              ...existing,
-              aliasPaths: [...prevAliases, params.tempPath],
-            };
-            await this.writeJsonFile(`books/${params.bookId}/index.json`, withAlias);
-            await this.rebuildLibraryIndexInternal();
+        if (isUserBooksSource) {
+          if (params.tempPath !== existingBookPath) {
+            const [oldSt, newSt] = await Promise.all([
+              this.plugin.fs
+                .stat({ path: existingBookPath })
+                .catch(() => ({ exists: false } as const)),
+              this.plugin.fs
+                .stat({ path: params.tempPath })
+                .catch(() => ({ exists: false } as const)),
+            ]);
+            const prevAliases = (existing.aliasPaths ?? []).filter(
+              (p) => p !== existingBookPath && p !== params.tempPath,
+            );
+            if (!oldSt.exists) {
+              // File was renamed in system Files app -> heal bookPath in place while preserving state & openedAt
+              const healed: PersistedBookIndexFile = {
+                ...existing,
+                fileName: params.fileName,
+                bookPath: params.tempPath,
+                ...(prevAliases.length > 0 ? { aliasPaths: prevAliases } : { aliasPaths: [] }),
+                size:
+                  newSt.exists && 'size' in newSt && typeof newSt.size === 'number' && newSt.size > 0
+                    ? newSt.size
+                    : existing.size,
+              };
+              await this.writeJsonFile(`books/${params.bookId}/index.json`, healed);
+              await this.rememberBookFiles(healed);
+              await this.upsertLibraryEntry(healed);
+            } else if (!(existing.aliasPaths ?? []).includes(params.tempPath)) {
+              const withAlias: PersistedBookIndexFile = {
+                ...existing,
+                aliasPaths: [...prevAliases, params.tempPath],
+              };
+              await this.writeJsonFile(`books/${params.bookId}/index.json`, withAlias);
+              await this.upsertLibraryEntry(withAlias);
+            }
+          }
+          const detail = await this.getUnlocked(params.bookId);
+          if (detail) {
+            const { index: _idx, ...summary } = detail;
+            return summary;
+          }
+        } else {
+          if (params.tempPath !== existingBookPath) {
+            await this.plugin.fs.remove({ path: params.tempPath }).catch(() => undefined);
+          }
+          await this.markOpenedUnlocked(params.bookId, Date.now());
+          const detail = await this.getUnlocked(params.bookId);
+          if (detail) {
+            const { index: _idx, ...summary } = detail;
+            return summary;
           }
         }
-        const detail = await this.get(params.bookId);
-        if (detail) {
-          const { index: _idx, ...summary } = detail;
-          return summary;
-        }
-      } else {
-        if (params.tempPath !== existingBookPath) {
-          await this.plugin.fs.remove({ path: params.tempPath }).catch(() => undefined);
-        }
-        await this.markOpened(params.bookId, Date.now());
-        const detail = await this.get(params.bookId);
-        if (detail) {
-          const { index: _idx, ...summary } = detail;
-          return summary;
-        }
       }
-    }
 
-    const fileExt = canonicalExtension(params.fileName, params.inspected.meta.format);
-    const adopted = await this.plugin.fs.stat({ path: params.tempPath });
-    if (!adopted.exists) {
-      throw new MiniBookError('not-found', `Staged import file missing: ${params.tempPath}`);
-    }
-
-    const preferredName = sanitizeReadableBookFileName(
-      params.inspected.meta.title || params.fileName,
-      fileExt,
-    );
-
-    const adoptedRes = await this.plugin.import.adopt({
-      tempPath: params.tempPath,
-      bookId: params.bookId,
-      ext: fileExt,
-      preferredName,
-    });
-
-    // Move or copy staged derived text.bin if present
-    let finalDerivedSize = 0;
-    if (params.stagedDerivedPath && params.derivedTextSize > 0) {
-      const targetDerived = `books/${params.bookId}/text.bin`;
-      await this.plugin.fs.remove({ path: targetDerived }).catch(() => undefined);
-      let pos = 0;
-      while (pos < params.derivedTextSize) {
-        const ask = Math.min(1024 * 1024, params.derivedTextSize - pos);
-        const chunk = await this.plugin.fs.read({
-          path: params.stagedDerivedPath,
-          offset: pos,
-          length: ask,
-        });
-        if (!chunk.base64 || chunk.bytesRead <= 0) break;
-        await this.plugin.fs.append({ path: targetDerived, base64: chunk.base64 });
-        pos += chunk.bytesRead;
+      const fileExt = canonicalExtension(params.fileName, params.inspected.meta.format);
+      const adopted = await this.plugin.fs.stat({ path: params.tempPath });
+      if (!adopted.exists) {
+        throw new MiniBookError('not-found', `Staged import file missing: ${params.tempPath}`);
       }
-      await this.plugin.fs.remove({ path: params.stagedDerivedPath }).catch(() => undefined);
-      finalDerivedSize = pos;
-    }
 
-    let coverExt: string | null = null;
-    let coverMime: string | null = null;
-    const hasCover = Boolean(
-      params.inspected.cover && params.inspected.cover.bytes.byteLength > 0,
-    );
-    if (hasCover && params.inspected.cover) {
-      coverMime = params.inspected.cover.mime;
-      coverExt = coverExtForMime(coverMime);
-      await this.plugin.fs.writeAtomic({
-        path: `books/${params.bookId}/cover.${coverExt}`,
-        base64: bytesToBase64(params.inspected.cover.bytes),
+      const preferredName = sanitizeReadableBookFileName(
+        params.inspected.meta.title || params.fileName,
+        fileExt,
+      );
+
+      const adoptedRes = await this.plugin.import.adopt({
+        tempPath: params.tempPath,
+        bookId: params.bookId,
+        ext: fileExt,
+        preferredName,
       });
-    }
 
-    const now = Date.now();
-    const rec: PersistedBookIndexFile = {
-      id: params.bookId,
-      meta: params.inspected.meta,
-      index: params.inspected.index,
-      fileName: params.fileName,
-      fileExt,
-      bookPath: adoptedRes.path,
-      size: adoptedRes.size,
-      derivedTextSize: finalDerivedSize,
-      hasCover,
-      coverExt,
-      coverMime,
-      addedAt: now,
-      openedAt: null,
-      finished: false,
-    };
+      // Move or copy staged derived text.bin if present
+      let finalDerivedSize = 0;
+      if (params.stagedDerivedPath && params.derivedTextSize > 0) {
+        const targetDerived = `books/${params.bookId}/text.bin`;
+        await this.plugin.fs.remove({ path: targetDerived }).catch(() => undefined);
+        let pos = 0;
+        while (pos < params.derivedTextSize) {
+          const ask = Math.min(1024 * 1024, params.derivedTextSize - pos);
+          const chunk = await this.plugin.fs.read({
+            path: params.stagedDerivedPath,
+            offset: pos,
+            length: ask,
+          });
+          if (!chunk.base64 || chunk.bytesRead <= 0) break;
+          await this.plugin.fs.append({ path: targetDerived, base64: chunk.base64 });
+          pos += chunk.bytesRead;
+        }
+        await this.plugin.fs.remove({ path: params.stagedDerivedPath }).catch(() => undefined);
+        finalDerivedSize = pos;
+      }
 
-    await this.writeJsonFile(`books/${params.bookId}/index.json`, rec);
-    await this.writeJsonFile(`books/${params.bookId}/state.json`, {
-      position: null,
-      bookmarks: [],
-    } satisfies PersistedBookStateFile);
+      let coverExt: string | null = null;
+      let coverMime: string | null = null;
+      const hasCover = Boolean(
+        params.inspected.cover && params.inspected.cover.bytes.byteLength > 0,
+      );
+      if (hasCover && params.inspected.cover) {
+        coverMime = params.inspected.cover.mime;
+        coverExt = coverExtForMime(coverMime);
+        await this.plugin.fs.writeAtomic({
+          path: `books/${params.bookId}/cover.${coverExt}`,
+          base64: bytesToBase64(params.inspected.cover.bytes),
+        });
+      }
 
-    await this.rememberBookFiles(rec);
-    await this.rebuildLibraryIndexInternal();
-    return this.toLibraryBook(rec, 0);
+      const now = Date.now();
+      const rec: PersistedBookIndexFile = {
+        id: params.bookId,
+        meta: params.inspected.meta,
+        index: params.inspected.index,
+        fileName: params.fileName,
+        fileExt,
+        bookPath: adoptedRes.path,
+        size: adoptedRes.size,
+        derivedTextSize: finalDerivedSize,
+        hasCover,
+        coverExt,
+        coverMime,
+        addedAt: now,
+        openedAt: null,
+        finished: false,
+      };
+
+      const initialState: PersistedBookStateFile = { position: null, bookmarks: [] };
+      await this.writeJsonFile(`books/${params.bookId}/index.json`, rec);
+      await this.writeJsonFile(`books/${params.bookId}/state.json`, initialState);
+      await this.writeJsonFile(`books/${params.bookId}/bookmarks.json`, {
+        bookmarks: [],
+      } satisfies PersistedBookmarksFile);
+      this.bookmarksMigrated.add(params.bookId);
+
+      await this.rememberBookFiles(rec);
+      await this.upsertLibraryEntry(rec, initialState);
+      return this.toLibraryBook(rec, 0);
+    });
   }
 
   async remove(id: BookId): Promise<void> {
-    const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
-      () => null,
-    );
-    const pathsToDelete = new Set<string>();
-    const cachedPath = this.pathMeta.get(id)?.bookPath;
-    if (cachedPath) pathsToDelete.add(cachedPath);
-    if (rec) {
-      pathsToDelete.add(resolvePersistedBookPath(rec));
-      for (const alias of rec.aliasPaths ?? []) {
-        if (alias && alias.trim().length > 0) {
-          pathsToDelete.add(alias.trim());
+    await this.withBookLock(id, async () => {
+      const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
+        () => null,
+      );
+      const pathsToDelete = new Set<string>();
+      const cachedPath = this.pathMeta.get(id)?.bookPath;
+      if (cachedPath) pathsToDelete.add(cachedPath);
+      if (rec) {
+        pathsToDelete.add(resolvePersistedBookPath(rec));
+        for (const alias of rec.aliasPaths ?? []) {
+          if (alias && alias.trim().length > 0) {
+            pathsToDelete.add(alias.trim());
+          }
         }
       }
-    }
-    this.pathMeta.delete(id);
-    for (const p of pathsToDelete) {
-      if (!p.startsWith(`books/${id}/`)) {
-        await this.plugin.fs.remove({ path: p }).catch(() => undefined);
+      this.pathMeta.delete(id);
+      this.bookmarksMigrated.delete(id);
+      for (const p of pathsToDelete) {
+        if (!p.startsWith(`books/${id}/`)) {
+          await this.plugin.fs.remove({ path: p }).catch(() => undefined);
+        }
       }
-    }
-    await this.plugin.fs.remove({ path: `books/${id}` });
-    await this.rebuildLibraryIndexInternal();
+      await this.plugin.fs.remove({ path: `books/${id}` });
+      await this.removeLibraryEntry(id);
+    });
   }
 
   async getShareTarget(id: BookId): Promise<{
@@ -643,47 +844,58 @@ export class FileLibraryStore {
     readonly mimeType: string;
   }> {
     await this.ensureLegacyBooksMigrated();
-    const rawRec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
-      () => null,
-    );
-    const rec = rawRec ? await this.healRenamedBookIfNeeded(rawRec) : null;
-    const cached = this.pathMeta.get(id);
-    const path = rec ? resolvePersistedBookPath(rec) : cached?.bookPath;
-    if (!path) {
-      throw new MiniBookError('not-found', `Book not found: ${id}`);
-    }
-    const st = await this.plugin.fs.stat({ path });
-    if (!st.exists || st.isDirectory) {
-      throw new MiniBookError('not-found', `Book file missing: ${path}`);
-    }
-    const title = rec ? rec.meta.title || rec.fileName : id;
-    const ext = rec ? rec.fileExt : path.split('.').pop() ?? 'epub';
-    return {
-      path,
-      title,
-      mimeType: mimeFromPath(`book.${ext}`),
-    };
+    return this.withBookLock(id, async () => {
+      const rawRec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
+        () => null,
+      );
+      const rec = rawRec ? await this.healRenamedBookIfNeededUnlocked(rawRec) : null;
+      const cached = this.pathMeta.get(id);
+      const path = rec ? resolvePersistedBookPath(rec) : cached?.bookPath;
+      if (!path) {
+        throw new MiniBookError('not-found', `Book not found: ${id}`);
+      }
+      const st = await this.plugin.fs.stat({ path });
+      if (!st.exists || st.isDirectory) {
+        throw new MiniBookError('not-found', `Book file missing: ${path}`);
+      }
+      const title = rec ? rec.meta.title || rec.fileName : id;
+      const ext = rec ? rec.fileExt : path.split('.').pop() ?? 'epub';
+      return {
+        path,
+        title,
+        mimeType: mimeFromPath(`book.${ext}`),
+      };
+    });
   }
 
   async setFinished(id: BookId, finished: boolean): Promise<void> {
-    const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`);
-    if (!rec) {
-      throw new MiniBookError('not-found', `Book not found: ${id}`);
-    }
-    const updated: PersistedBookIndexFile = { ...rec, finished };
+    await this.withBookLock(id, async () => {
+      const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
+        () => null,
+      );
+      if (!rec) return;
+      const updated: PersistedBookIndexFile = { ...rec, finished };
+      await this.writeJsonFile(`books/${id}/index.json`, updated);
+      await this.upsertLibraryEntry(updated);
+    });
+  }
+
+  private async markOpenedUnlocked(id: BookId, openedAt: EpochMs): Promise<void> {
+    const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`).catch(
+      () => null,
+    );
+    if (!rec) return;
+    const nextOpenedAt = effectiveOpenedAt(rec.openedAt, openedAt) ?? openedAt;
+    const updated: PersistedBookIndexFile = { ...rec, openedAt: nextOpenedAt };
     await this.writeJsonFile(`books/${id}/index.json`, updated);
-    await this.rebuildLibraryIndexInternal();
+    await this.upsertLibraryEntry(updated);
   }
 
   async markOpened(id: BookId, openedAt: EpochMs = Date.now()): Promise<void> {
-    const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${id}/index.json`);
-    if (!rec) return;
-    const updated: PersistedBookIndexFile = { ...rec, openedAt };
-    await this.writeJsonFile(`books/${id}/index.json`, updated);
-    await this.rebuildLibraryIndexInternal();
+    await this.withBookLock(id, () => this.markOpenedUnlocked(id, openedAt));
   }
 
-  private async readStateFile(bookId: BookId): Promise<PersistedBookStateFile> {
+  private async readStateFileUnlocked(bookId: BookId): Promise<PersistedBookStateFile> {
     try {
       const parsed = await this.readJsonFile<PersistedBookStateFile>(`books/${bookId}/state.json`);
       if (parsed && typeof parsed === 'object') {
@@ -698,74 +910,135 @@ export class FileLibraryStore {
     return { position: null, bookmarks: [] };
   }
 
+  /**
+   * Reads bookmarks from authoritative `books/<bookId>/bookmarks.json` when present,
+   * falling back to legacy `books/<bookId>/state.json.bookmarks` only before `bookmarks.json` exists.
+   */
+  private async readBookmarksUnlocked(bookId: BookId): Promise<Bookmark[]> {
+    const bookmarksPath = `books/${bookId}/bookmarks.json`;
+    const st = await this.plugin.fs
+      .stat({ path: bookmarksPath })
+      .catch(() => ({ exists: false } as const));
+    if (st.exists && !st.isDirectory) {
+      this.bookmarksMigrated.add(bookId);
+      try {
+        const parsed = await this.readJsonFile<PersistedBookmarksFile | readonly Bookmark[]>(
+          bookmarksPath,
+        );
+        if (Array.isArray(parsed)) return [...parsed];
+        if (parsed && typeof parsed === 'object' && Array.isArray((parsed as PersistedBookmarksFile).bookmarks)) {
+          return [...(parsed as PersistedBookmarksFile).bookmarks];
+        }
+      } catch {
+        // corrupt bookmarks.json -> return empty rather than reviving stale state.json.bookmarks
+      }
+      return [];
+    }
+    const legacyState = await this.readStateFileUnlocked(bookId);
+    return [...legacyState.bookmarks];
+  }
+
+  /**
+   * Ensures any legacy `state.json.bookmarks` are rescued into `books/<bookId>/bookmarks.json`
+   * before `savePosition` overwrites `state.json` with empty `bookmarks: []`.
+   */
+  private async ensureBookmarksMigratedUnlocked(bookId: BookId): Promise<void> {
+    if (this.bookmarksMigrated.has(bookId)) return;
+    const bookmarksPath = `books/${bookId}/bookmarks.json`;
+    const st = await this.plugin.fs
+      .stat({ path: bookmarksPath })
+      .catch(() => ({ exists: false } as const));
+    if (st.exists && !st.isDirectory) {
+      this.bookmarksMigrated.add(bookId);
+      return;
+    }
+    const legacyState = await this.readStateFileUnlocked(bookId);
+    await this.writeJsonFile(bookmarksPath, {
+      bookmarks: legacyState.bookmarks,
+    } satisfies PersistedBookmarksFile);
+    this.bookmarksMigrated.add(bookId);
+  }
+
   async getPosition(bookId: BookId): Promise<SavedPosition | null> {
-    const state = await this.readStateFile(bookId);
-    return state.position;
+    return this.withBookLock(bookId, async () => {
+      const state = await this.readStateFileUnlocked(bookId);
+      return state.position;
+    });
   }
 
   async savePosition(bookId: BookId, pos: SavedPosition): Promise<void> {
-    const state = await this.readStateFile(bookId);
-    const nextState: PersistedBookStateFile = {
-      position: pos,
-      bookmarks: state.bookmarks,
-    };
-    await this.writeJsonFile(`books/${bookId}/state.json`, nextState);
-
-    // Update openedAt + fraction in index/library
-    const rec = await this.readJsonFile<PersistedBookIndexFile>(`books/${bookId}/index.json`).catch(
-      () => null,
-    );
-    if (rec) {
-      await this.writeJsonFile(`books/${bookId}/index.json`, {
-        ...rec,
-        openedAt: pos.updatedAt || Date.now(),
-      });
-      await this.rebuildLibraryIndexInternal();
-    }
+    await this.withBookLock(bookId, async () => {
+      // Deleted-book resurrection guard: bail out silently if index.json was removed concurrently.
+      if (!(await this.bookIndexExistsUnlocked(bookId))) {
+        return;
+      }
+      await this.ensureBookmarksMigratedUnlocked(bookId);
+      const nextState: PersistedBookStateFile = {
+        position: pos,
+        bookmarks: [],
+      };
+      await this.writeJsonFile(`books/${bookId}/state.json`, nextState);
+      await this.patchLibraryEntryPosition(bookId, pos);
+    });
   }
 
   async listBookmarks(bookId: BookId): Promise<Bookmark[]> {
-    const state = await this.readStateFile(bookId);
-    return [...state.bookmarks].sort((a, b) =>
-      a.section !== b.section ? a.section - b.section : a.offset - b.offset,
-    );
+    return this.withBookLock(bookId, async () => {
+      const bookmarks = await this.readBookmarksUnlocked(bookId);
+      return bookmarks.sort((a, b) =>
+        a.section !== b.section ? a.section - b.section : a.offset - b.offset,
+      );
+    });
   }
 
   async addBookmark(bookId: BookId, input: BookmarkInput): Promise<Bookmark> {
-    const state = await this.readStateFile(bookId);
-    const existing = state.bookmarks.find(
-      (b) => b.section === input.section && b.offset === input.offset,
-    );
-    const now = Date.now();
-    const created: Bookmark = existing
-      ? { ...existing, fraction: input.fraction, label: input.label }
-      : {
-          id: `bm_${now}_${Math.random().toString(36).slice(2, 8)}`,
-          bookId,
-          section: input.section,
-          offset: input.offset,
-          fraction: input.fraction,
-          label: input.label,
-          createdAt: now,
-        };
+    return this.withBookLock(bookId, async () => {
+      const now = Date.now();
+      const buildBookmark = (existing?: Bookmark): Bookmark =>
+        existing
+          ? { ...existing, fraction: input.fraction, label: input.label }
+          : {
+              id: `bm_${now}_${Math.random().toString(36).slice(2, 8)}`,
+              bookId,
+              section: input.section,
+              offset: input.offset,
+              fraction: input.fraction,
+              label: input.label,
+              createdAt: now,
+            };
 
-    const others = state.bookmarks.filter((b) => b.id !== created.id);
-    await this.writeJsonFile(`books/${bookId}/state.json`, {
-      position: state.position,
-      bookmarks: [...others, created],
-    } satisfies PersistedBookStateFile);
-    return created;
+      if (!(await this.bookIndexExistsUnlocked(bookId))) {
+        return buildBookmark();
+      }
+
+      const bookmarks = await this.readBookmarksUnlocked(bookId);
+      const existing = bookmarks.find(
+        (b) => b.section === input.section && b.offset === input.offset,
+      );
+      const created = buildBookmark(existing);
+      const others = bookmarks.filter((b) => b.id !== created.id);
+      await this.writeJsonFile(`books/${bookId}/bookmarks.json`, {
+        bookmarks: [...others, created],
+      } satisfies PersistedBookmarksFile);
+      this.bookmarksMigrated.add(bookId);
+      return created;
+    });
   }
 
   async removeBookmark(bookId: BookId, bookmarkId: string): Promise<void> {
-    const state = await this.readStateFile(bookId);
-    await this.writeJsonFile(`books/${bookId}/state.json`, {
-      position: state.position,
-      bookmarks: state.bookmarks.filter((b) => b.id !== bookmarkId),
-    } satisfies PersistedBookStateFile);
+    await this.withBookLock(bookId, async () => {
+      if (!(await this.bookIndexExistsUnlocked(bookId))) {
+        return;
+      }
+      const bookmarks = await this.readBookmarksUnlocked(bookId);
+      await this.writeJsonFile(`books/${bookId}/bookmarks.json`, {
+        bookmarks: bookmarks.filter((b) => b.id !== bookmarkId),
+      } satisfies PersistedBookmarksFile);
+      this.bookmarksMigrated.add(bookId);
+    });
   }
 
-  async getSettings(): Promise<AppSettings> {
+  private async readSettingsUnlocked(): Promise<AppSettings> {
     try {
       const raw = await this.readJsonFile<Partial<AppSettings>>('settings.json');
       if (raw && typeof raw === 'object') {
@@ -777,11 +1050,17 @@ export class FileLibraryStore {
     return DEFAULT_APP_SETTINGS;
   }
 
+  async getSettings(): Promise<AppSettings> {
+    return this.withSettingsLock(() => this.readSettingsUnlocked());
+  }
+
   async updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-    const current = await this.getSettings();
-    const next = mergeAppSettings(current, patch);
-    await this.writeJsonFile('settings.json', next);
-    return next;
+    return this.withSettingsLock(async () => {
+      const current = await this.readSettingsUnlocked();
+      const next = mergeAppSettings(current, patch);
+      await this.writeJsonFile('settings.json', next);
+      return next;
+    });
   }
 
   async booksStorageBytes(): Promise<number> {

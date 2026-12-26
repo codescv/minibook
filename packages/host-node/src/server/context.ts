@@ -132,7 +132,7 @@ export function createNodeHostContext(options?: NodeHostOptions): NodeHostContex
 
   const info: HostInfo = {
     platform: 'desktop',
-    appVersion: options?.appVersion ?? '0.2.18',
+    appVersion: options?.appVersion ?? '0.2.19',
     capabilities: {
       nativeSpeechQueue: false,
       volumeKeyPaging: false,

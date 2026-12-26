@@ -517,4 +517,91 @@ describe('ReaderScreen relayout & chapter navigation concurrency regressions', (
       container.remove();
     }
   });
+
+  it('flushes pending debounced savePosition on unmount and pagehide instead of dropping it', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({ initialSettings: { einkMode: 'off' } });
+    const saved: Array<{ bookId: string; section: number; offset: number }> = [];
+    const origSave = host.state.savePosition.bind(host.state);
+    host.state.savePosition = async (bookId, pos) => {
+      saved.push({ bookId, section: pos.section, offset: pos.offset });
+      return origSave(bookId, pos);
+    };
+
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+    try {
+      act(() => {
+        useRouteStore.getState().openBook('b_dickens');
+      });
+      await waitFor(() => {
+        const f = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(f?.contentDocument?.body?.textContent).toContain('I. The Period');
+      });
+
+      // Turn to Chapter II, then immediately navigate back to Library BEFORE the 450ms debounce fires!
+      saved.length = 0;
+      act(() => {
+        fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+      });
+      await waitFor(() => {
+        const f = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(f?.contentDocument?.body?.textContent).toContain('II. The Mail');
+      });
+      // Navigating back to Library (< 450ms debounce) flushes section 1 immediately!
+      act(() => {
+        useRouteStore.getState().openLibrary();
+      });
+      expect(saved.some((s) => s.bookId === 'b_dickens' && s.section === 1)).toBe(true);
+
+      // Re-open book and verify pagehide flushes immediately before the 450ms timer expires
+      saved.length = 0;
+      act(() => {
+        useRouteStore.getState().openBook('b_dickens');
+      });
+      await waitFor(() => {
+        const f = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(f?.contentDocument?.body?.textContent).toContain('II. The Mail');
+      });
+      saved.length = 0;
+      act(() => {
+        fireEvent.keyDown(document.body, { key: 'ArrowRight' });
+      });
+      await waitFor(() => {
+        const f = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(f?.contentDocument?.body?.textContent).toContain('III. The Night Shadows');
+      });
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(saved.some((s) => s.bookId === 'b_dickens' && s.section === 2)).toBe(true);
+
+      // Turn back to Chapter II and immediately unmount the whole app (< 450ms debounce) -> unmount cleanup flushes section 1!
+      saved.length = 0;
+      act(() => {
+        fireEvent.keyDown(document.body, { key: 'ArrowLeft' });
+      });
+      await waitFor(() => {
+        const f = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(f?.contentDocument?.body?.textContent).toContain('II. The Mail');
+      });
+      act(() => {
+        mounted.unmount();
+      });
+      expect(saved.some((s) => s.bookId === 'b_dickens' && s.section === 1)).toBe(true);
+    } finally {
+      mounted.unmount();
+      container.remove();
+    }
+  });
 });

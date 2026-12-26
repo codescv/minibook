@@ -205,12 +205,21 @@ public class ReadAloudQueueTest {
 
     @After
     public void tearDown() {
+        if (journal != null) {
+            journal.flush();
+            journal.shutdown();
+        }
         AtomicFiles.deleteRecursively(tempRoot);
     }
 
     @Test
     public void enforces8sOnlineAndParagraphStickySystemFallbackThenRecoversNextParagraph() throws Exception {
-        // Seed state.json with an existing bookmark to ensure SpeechJournal preserves bookmarks!
+        // Seed index.json + state.json with an existing bookmark to ensure SpeechJournal preserves bookmarks!
+        AtomicFiles.writeAtomic(
+            tempRoot,
+            "books/b_novel/index.json",
+            "{\"id\":\"b_novel\"}".getBytes(StandardCharsets.UTF_8)
+        );
         JSONObject initialState = new JSONObject();
         JSONObject initialPos = new JSONObject();
         initialPos.put("section", 0);
@@ -431,5 +440,81 @@ public class ReadAloudQueueTest {
         );
         assertEquals(2, multiOut.length());
         assertEquals("MultiTTS · xiaoxiao", multiOut.getJSONObject(0).getString("name"));
+    }
+
+    @Test
+    public void speechJournalSkipsDeletedBookWithoutIndexJsonAndNeverResurrectsState() throws Exception {
+        // Case 1: Book directory does not exist at all
+        journal.writeUtteranceStart("b_deleted", 0, 120, "0:120-150", "Should not resurrect", 10_000L);
+        journal.flush();
+
+        File deletedDir = new File(tempRoot, "books/b_deleted");
+        assertFalse("Deleted book directory must not be recreated", deletedDir.exists());
+        File deletedState = new File(deletedDir, "state.json");
+        assertFalse("Deleted book state.json must not be created", deletedState.exists());
+
+        // Case 2: Book directory exists without index.json (mid-deletion)
+        File partialDir = new File(tempRoot, "books/b_partial");
+        assertTrue(partialDir.mkdirs());
+        journal.writeUtteranceStart("b_partial", 0, 200, "0:200-230", "Still deleted", 11_000L);
+        journal.flush();
+        assertFalse(
+            "state.json must not be written when index.json is absent",
+            new File(partialDir, "state.json").exists()
+        );
+    }
+
+    @Test
+    public void speechJournalWritesOffCallerThreadInFifoOrderAndSerializesWithAtomicFilesPathLock()
+        throws Exception {
+        AtomicFiles.writeAtomic(
+            tempRoot,
+            "books/b_async/index.json",
+            "{\"id\":\"b_async\"}".getBytes(StandardCharsets.UTF_8)
+        );
+        AtomicFiles.writeAtomic(
+            tempRoot,
+            "books/b_async/state.json",
+            "{\"position\":{\"section\":0,\"offset\":1,\"fraction\":0.33,\"snippet\":\"init\",\"updatedAt\":1},\"bookmarks\":[]}"
+                .getBytes(StandardCharsets.UTF_8)
+        );
+
+        File stateFile = AtomicFiles.resolveInJail(tempRoot, "books/b_async/state.json", false);
+        File bookDir = AtomicFiles.resolveInJail(tempRoot, "books/b_async", false);
+        assertEquals(
+            "Book directory and state.json must share the same per-book lock key",
+            AtomicFiles.lockKeyFor(tempRoot, bookDir),
+            AtomicFiles.lockKeyFor(tempRoot, stateFile)
+        );
+
+        // Hold the shared per-book lock on the caller thread while submitting writes:
+        // 1. writeUtteranceStart MUST return immediately without deadlocking (proving off-thread dispatch)
+        // 2. state.json MUST remain untouched until the lock is released (proving lock mutual exclusion)
+        synchronized (AtomicFiles.lockForPath(tempRoot, stateFile)) {
+            journal.writeUtteranceStart("b_async", 0, 10, "0:10-20", "first", 100L);
+            journal.writeUtteranceStart("b_async", 0, 20, "0:20-30", "second", 200L);
+            journal.writeUtteranceStart("b_async", 1, 30, "1:30-40", "third", 300L);
+            Thread.sleep(40L);
+            JSONObject midState = new JSONObject(
+                new String(Files.readAllBytes(stateFile.toPath()), StandardCharsets.UTF_8)
+            );
+            assertEquals(1, midState.getJSONObject("position").getInt("offset"));
+        }
+
+        // Release lock and flush -> writes complete in strict FIFO order on background thread
+        journal.flush();
+        JSONObject finalState = new JSONObject(
+            new String(Files.readAllBytes(stateFile.toPath()), StandardCharsets.UTF_8)
+        );
+        assertEquals(1, finalState.getJSONObject("position").getInt("section"));
+        assertEquals(30, finalState.getJSONObject("position").getInt("offset"));
+        assertEquals(0.33, finalState.getJSONObject("position").getDouble("fraction"), 1e-6);
+        assertEquals("third", finalState.getJSONObject("position").getString("snippet"));
+
+        // Concurrent deletion while journal writes are queued never resurrects state.json
+        AtomicFiles.remove(tempRoot, "books/b_async");
+        journal.writeUtteranceStart("b_async", 1, 40, "1:40-50", "after-delete", 400L);
+        journal.flush();
+        assertFalse("Deleted book must stay deleted after queued journal write", stateFile.exists());
     }
 }
