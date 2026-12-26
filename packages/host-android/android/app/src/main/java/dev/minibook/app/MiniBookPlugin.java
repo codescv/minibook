@@ -1041,48 +1041,37 @@ public class MiniBookPlugin extends Plugin {
 
         ioPool.execute(() -> {
             try {
+                Map<String, String> rawHeaderMap = jsonObjectToMap(rawHeaders);
+                boolean hasSecretHeaders = containsSecretPlaceholder(rawHeaderMap);
                 Map<String, String> headers = substituteSecretHeaders(
-                    jsonObjectToMap(rawHeaders),
+                    rawHeaderMap,
                     parsedUrl
                 );
-                OkHttpClient client = okHttp.newBuilder()
-                    .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                    .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                    .build();
+                byte[] requestBodyBytes = null;
+                if (!"GET".equals(method) && !"HEAD".equals(method)
+                    && bodyBase64 != null && !bodyBase64.isEmpty()) {
+                    requestBodyBytes = Base64.decode(bodyBase64, Base64.DEFAULT);
+                }
+                HttpExecutionResult res = executeHttpRequest(
+                    okHttp,
+                    parsedUrl,
+                    method,
+                    headers,
+                    requestBodyBytes,
+                    timeoutMs,
+                    hasSecretHeaders
+                );
 
-                Request.Builder rb = new Request.Builder().url(parsedUrl);
-                for (Map.Entry<String, String> entry : headers.entrySet()) {
-                    rb.header(entry.getKey(), entry.getValue());
+                JSObject headersObj = new JSObject();
+                for (Map.Entry<String, String> entry : res.headers.entrySet()) {
+                    headersObj.put(entry.getKey(), entry.getValue());
                 }
 
-                RequestBody okBody = null;
-                if (!"GET".equals(method) && !"HEAD".equals(method)) {
-                    byte[] payload = bodyBase64 != null && !bodyBase64.isEmpty()
-                        ? Base64.decode(bodyBase64, Base64.DEFAULT)
-                        : new byte[0];
-                    String ct = findHeaderIgnoreCase(headers, "Content-Type");
-                    MediaType mt = ct != null ? MediaType.parse(ct) : null;
-                    okBody = RequestBody.create(payload, mt);
-                }
-                rb.method(method, okBody);
-
-                try (Response resp = client.newCall(rb.build()).execute()) {
-                    byte[] respBytes = readBoundedHttpBody(resp.body(), MAX_HTTP_BODY_BYTES);
-                    Headers respHeaders = resp.headers();
-                    JSObject headersObj = new JSObject();
-                    for (int i = 0; i < respHeaders.size(); i++) {
-                        headersObj.put(
-                            respHeaders.name(i).toLowerCase(Locale.US),
-                            respHeaders.value(i)
-                        );
-                    }
-
-                    JSObject out = new JSObject();
-                    out.put("status", resp.code());
-                    out.put("headers", headersObj);
-                    out.put("bodyBase64", Base64.encodeToString(respBytes, Base64.NO_WRAP));
-                    call.resolve(out);
-                }
+                JSObject out = new JSObject();
+                out.put("status", res.status);
+                out.put("headers", headersObj);
+                out.put("bodyBase64", Base64.encodeToString(res.body, Base64.NO_WRAP));
+                call.resolve(out);
             } catch (MissingSecretException e) {
                 call.reject(e.getMessage(), "speech-auth", e);
             } catch (IllegalArgumentException e) {
@@ -1095,6 +1084,118 @@ public class MiniBookPlugin extends Plugin {
                 );
             }
         });
+    }
+
+    static final class HttpExecutionResult {
+        final int status;
+        final Map<String, String> headers;
+        final byte[] body;
+
+        HttpExecutionResult(int status, Map<String, String> headers, byte[] body) {
+            this.status = status;
+            this.headers = headers;
+            this.body = body;
+        }
+    }
+
+    static boolean containsSecretPlaceholder(@Nullable Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) return false;
+        for (String val : headers.values()) {
+            if (val != null && SECRET_PATTERN.matcher(val).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isRedirectStatus(int statusCode) {
+        return statusCode == 301
+            || statusCode == 302
+            || statusCode == 303
+            || statusCode == 307
+            || statusCode == 308;
+    }
+
+    static OkHttpClient buildHttpClientForRequest(
+        OkHttpClient baseClient,
+        int timeoutMs,
+        boolean hasSecretHeaders
+    ) {
+        OkHttpClient.Builder builder = baseClient.newBuilder()
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS);
+        if (hasSecretHeaders) {
+            builder.followRedirects(false).followSslRedirects(false);
+        }
+        return builder.build();
+    }
+
+    static OkHttpClient buildWebSocketClient(OkHttpClient baseClient, int timeoutMs) {
+        return baseClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build();
+    }
+
+    static HttpExecutionResult executeHttpRequest(
+        OkHttpClient baseClient,
+        HttpUrl parsedUrl,
+        String method,
+        Map<String, String> headers,
+        @Nullable byte[] requestBodyBytes,
+        int timeoutMs,
+        boolean hasSecretHeaders
+    ) throws IOException {
+        OkHttpClient client = buildHttpClientForRequest(baseClient, timeoutMs, hasSecretHeaders);
+
+        Request.Builder rb = new Request.Builder().url(parsedUrl);
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            rb.header(entry.getKey(), entry.getValue());
+        }
+
+        RequestBody okBody = null;
+        if (!"GET".equals(method) && !"HEAD".equals(method)) {
+            byte[] payload = requestBodyBytes != null ? requestBodyBytes : new byte[0];
+            String ct = findHeaderIgnoreCase(headers, "Content-Type");
+            MediaType mt = ct != null ? MediaType.parse(ct) : null;
+            okBody = RequestBody.create(payload, mt);
+        }
+        rb.method(method, okBody);
+
+        try (Response resp = client.newCall(rb.build()).execute()) {
+            if (hasSecretHeaders && (resp.isRedirect() || isRedirectStatus(resp.code()))) {
+                throw new IOException(
+                    "HTTP redirect (" + resp.code() + ") blocked for request carrying secret headers"
+                );
+            }
+            byte[] respBytes = readBoundedHttpBody(resp.body(), MAX_HTTP_BODY_BYTES);
+            Headers respHeaders = resp.headers();
+            Map<String, String> lowerHeaders = new HashMap<>(respHeaders.size());
+            for (int i = 0; i < respHeaders.size(); i++) {
+                lowerHeaders.put(
+                    respHeaders.name(i).toLowerCase(Locale.US),
+                    respHeaders.value(i)
+                );
+            }
+            return new HttpExecutionResult(resp.code(), lowerHeaders, respBytes);
+        }
+    }
+
+    static WebSocket openWebSocket(
+        OkHttpClient baseClient,
+        String url,
+        Map<String, String> headers,
+        int timeoutMs,
+        WebSocketListener listener
+    ) {
+        Request.Builder rb = new Request.Builder().url(url);
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            rb.header(entry.getKey(), entry.getValue());
+        }
+        OkHttpClient wsClient = buildWebSocketClient(baseClient, timeoutMs);
+        return wsClient.newWebSocket(rb.build(), listener);
     }
 
     private static byte[] readBoundedHttpBody(@Nullable ResponseBody body, int maxBytes) throws IOException {
@@ -1133,7 +1234,8 @@ public class MiniBookPlugin extends Plugin {
 
         ioPool.execute(() -> {
             try {
-                String httpEquiv = rawUrl
+                String trimmedUrl = rawUrl.trim();
+                String httpEquiv = trimmedUrl
                     .replaceFirst("(?i)^wss://", "https://")
                     .replaceFirst("(?i)^ws://", "http://");
                 HttpUrl parsed = HttpUrl.parse(httpEquiv);
@@ -1146,22 +1248,12 @@ public class MiniBookPlugin extends Plugin {
                     parsed
                 );
 
-                Request.Builder rb = new Request.Builder().url(rawUrl);
-                for (Map.Entry<String, String> entry : headers.entrySet()) {
-                    rb.header(entry.getKey(), entry.getValue());
-                }
-
-                OkHttpClient wsClient = okHttp.newBuilder()
-                    .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                    .readTimeout(0, TimeUnit.MILLISECONDS)
-                    .build();
-
                 WebSocket prev = sockets.remove(id);
                 if (prev != null) {
                     prev.close(1000, "replaced");
                 }
 
-                WebSocket ws = wsClient.newWebSocket(rb.build(), new WebSocketListener() {
+                WebSocket ws = openWebSocket(okHttp, trimmedUrl, headers, timeoutMs, new WebSocketListener() {
                     @Override
                     public void onOpen(WebSocket webSocket, Response response) {
                         JSObject ev = new JSObject();
@@ -2666,31 +2758,45 @@ public class MiniBookPlugin extends Plugin {
     // Safe Capacitor number extraction (`Number.intValue()` / `longValue()`)
     // -------------------------------------------------------------------------
 
-    private static final class MissingSecretException extends Exception {
+    static final class MissingSecretException extends Exception {
         MissingSecretException(String msg) {
             super(msg);
         }
+    }
+
+    interface SecretLookup {
+        @Nullable
+        String get(String name);
     }
 
     private Map<String, String> substituteSecretHeaders(
         Map<String, String> raw,
         HttpUrl targetUrl
     ) throws MissingSecretException {
-        if (raw.isEmpty()) return raw;
-
-        boolean hasSecretPlaceholder = false;
-        for (String val : raw.values()) {
-            if (SECRET_PATTERN.matcher(val).find()) {
-                hasSecretPlaceholder = true;
-                break;
-            }
+        if (!containsSecretPlaceholder(raw)) {
+            return raw;
         }
-        if (!hasSecretPlaceholder) {
+        List<HttpUrl> allowedOrigins = readConfiguredSpeechOrigins();
+        SharedPreferences prefs = getSecretsPrefs();
+        return substituteSecretHeaders(
+            raw,
+            targetUrl,
+            allowedOrigins,
+            name -> prefs.getString(name, null)
+        );
+    }
+
+    static Map<String, String> substituteSecretHeaders(
+        Map<String, String> raw,
+        HttpUrl targetUrl,
+        List<HttpUrl> allowedOrigins,
+        SecretLookup secretLookup
+    ) throws MissingSecretException {
+        if (!containsSecretPlaceholder(raw)) {
             return raw;
         }
 
         // Restrict {{secret:*}} substitution strictly to configured customSpeechServer / qwenServer origins
-        List<HttpUrl> allowedOrigins = readConfiguredSpeechOrigins();
         boolean originAllowed = false;
         for (HttpUrl allowedOrigin : allowedOrigins) {
             if (targetUrl.scheme().equalsIgnoreCase(allowedOrigin.scheme())
@@ -2707,7 +2813,6 @@ public class MiniBookPlugin extends Plugin {
             );
         }
 
-        SharedPreferences prefs = getSecretsPrefs();
         Map<String, String> out = new HashMap<>(raw.size());
         for (Map.Entry<String, String> e : raw.entrySet()) {
             String val = e.getValue();
@@ -2715,7 +2820,7 @@ public class MiniBookPlugin extends Plugin {
             StringBuffer sb = new StringBuffer();
             while (m.find()) {
                 String secretName = m.group(1);
-                String secretVal = secretName != null ? prefs.getString(secretName, null) : null;
+                String secretVal = secretName != null ? secretLookup.get(secretName) : null;
                 if (secretVal == null || secretVal.isEmpty()) {
                     throw new MissingSecretException("Missing secret: " + secretName);
                 }
