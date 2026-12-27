@@ -84,7 +84,6 @@ import org.json.JSONObject;
  */
 @CapacitorPlugin(name = "MiniBook")
 public class MiniBookPlugin extends Plugin {
-    private static final String SECRETS_PREFS = "minibook_secrets";
     private static final String UPDATER_PREFS = "minibook_updater";
     private static final String KEY_PENDING_APK_PATH = "pending_apk_path";
     private static final String KEY_PENDING_APK_SAVED_AT = "pending_apk_saved_at";
@@ -110,6 +109,7 @@ public class MiniBookPlugin extends Plugin {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ConcurrentHashMap<String, WebSocket> sockets = new ConcurrentHashMap<>();
     @Nullable private volatile ModelDownloadManager modelDownloader;
+    @Nullable private volatile MiniBookSecretStore secretStore;
 
     private final OkHttpClient okHttp = new OkHttpClient.Builder()
         .followRedirects(true)
@@ -448,8 +448,7 @@ public class MiniBookPlugin extends Plugin {
                 JailedRoute route = routeForPath(path);
                 File target = AtomicFiles.resolveInJail(route.baseRoot, route.subPath, false);
                 String localBase = getBridge() != null ? getBridge().getLocalUrl() : "https://localhost";
-                String abs = target.getAbsolutePath();
-                String url = localBase + "/_capacitor_file_" + (abs.startsWith("/") ? abs : "/" + abs);
+                String url = MiniBookFileAccessGuard.buildFileUrl(localBase, target.getCanonicalPath());
                 JSObject res = new JSObject();
                 res.put("url", url);
                 call.resolve(res);
@@ -1427,10 +1426,19 @@ public class MiniBookPlugin extends Plugin {
             call.reject("id and path are required", "invalid-argument");
             return;
         }
+        File jailedAudio = MiniBookFileAccessGuard.resolveAllowedSpeechAudioFile(
+            getContext().getCacheDir(),
+            path
+        );
+        if (jailedAudio == null) {
+            call.reject("Invalid speech audio path", "invalid-argument");
+            return;
+        }
+        final String safePath = jailedAudio.getAbsolutePath();
         ReadAloudService svc = ReadAloudService.peekInstance();
         if (svc != null) {
             mainHandler.post(() -> {
-                svc.getQueueEngine().attachAudio(id, path, durationMs, marks);
+                svc.getQueueEngine().attachAudio(id, safePath, durationMs, marks);
                 call.resolve(new JSObject());
             });
         } else {
@@ -1917,8 +1925,17 @@ public class MiniBookPlugin extends Plugin {
     // §6. Secrets (`secrets*`) & `openExternal`
     // -------------------------------------------------------------------------
 
-    private SharedPreferences getSecretsPrefs() {
-        return getContext().getSharedPreferences(SECRETS_PREFS, Context.MODE_PRIVATE);
+    private MiniBookSecretStore getSecretStore() {
+        MiniBookSecretStore existing = secretStore;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (secretStore == null) {
+                secretStore = MiniBookSecretStore.createDefault(getContext());
+            }
+            return secretStore;
+        }
     }
 
     @PluginMethod
@@ -1932,14 +1949,14 @@ public class MiniBookPlugin extends Plugin {
         String value = (data != null && data.has("value") && !data.isNull("value"))
             ? data.optString("value", "")
             : null;
-        SharedPreferences.Editor editor = getSecretsPrefs().edit();
-        if (value == null || value.isEmpty()) {
-            editor.remove(name.trim());
-        } else {
-            editor.putString(name.trim(), value);
+        try {
+            getSecretStore().set(name.trim(), value);
+            call.resolve(new JSObject());
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage(), "invalid-argument", e);
+        } catch (IOException e) {
+            call.reject("Failed to store secret securely", "speech-auth", e);
         }
-        editor.apply();
-        call.resolve(new JSObject());
     }
 
     @PluginMethod
@@ -1949,9 +1966,8 @@ public class MiniBookPlugin extends Plugin {
             call.reject("Secret name is required", "invalid-argument");
             return;
         }
-        String val = getSecretsPrefs().getString(name.trim(), null);
         JSObject out = new JSObject();
-        out.put("exists", val != null && !val.isEmpty());
+        out.put("exists", getSecretStore().has(name.trim()));
         call.resolve(out);
     }
 
@@ -1959,7 +1975,7 @@ public class MiniBookPlugin extends Plugin {
     public void secretsRemove(PluginCall call) {
         String name = call.getString("name");
         if (name != null && !name.trim().isEmpty()) {
-            getSecretsPrefs().edit().remove(name.trim()).apply();
+            getSecretStore().remove(name.trim());
         }
         call.resolve(new JSObject());
     }
@@ -2777,12 +2793,12 @@ public class MiniBookPlugin extends Plugin {
             return raw;
         }
         List<HttpUrl> allowedOrigins = readConfiguredSpeechOrigins();
-        SharedPreferences prefs = getSecretsPrefs();
+        MiniBookSecretStore store = getSecretStore();
         return substituteSecretHeaders(
             raw,
             targetUrl,
             allowedOrigins,
-            name -> prefs.getString(name, null)
+            store::get
         );
     }
 

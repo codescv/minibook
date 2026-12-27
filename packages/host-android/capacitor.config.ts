@@ -6,6 +6,7 @@ const config: CapacitorConfig = {
   webDir: 'www',
   android: {
     allowMixedContent: false,
+    resolveServiceWorkerRequests: false,
     webContentsDebuggingEnabled: false,
   },
   server: {

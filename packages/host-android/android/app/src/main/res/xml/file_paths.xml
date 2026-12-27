@@ -2,9 +2,8 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-media-path name="exported_books" path="Books" />
     <external-files-path name="external_books" path="Books" />
-    <files-path name="internal_files" path="." />
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
+    <files-path name="minibook_data" path="MiniBookData/" />
+    <files-path name="internal_books" path="Books/" />
     <cache-path name="feedback" path="feedback/" />
     <cache-path name="updates" path="updates/" />
 </paths>

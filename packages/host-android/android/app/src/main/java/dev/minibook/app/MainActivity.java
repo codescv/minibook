@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -14,6 +15,10 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
@@ -27,11 +32,16 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.ServerPath;
 import com.getcapacitor.WebViewListener;
 import dev.minibook.app.ota.VibeOtaManager;
 import dev.minibook.app.ota.VibeOtaWatchdog;
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -84,6 +94,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         CrashLogRecorder.install(getApplicationContext(), MiniBookDiagLog.shared());
+        // Override Capacitor's built-in `WebView` plugin before super.onCreate so JS cannot
+        // point WebViewLocalServer at arbitrary directories or inspect vibe_ota paths.
+        registerPlugin(LockedWebViewPlugin.class);
         registerPlugin(MiniBookPlugin.class);
         registerPlugin(MiniBookOtaPlugin.class);
 
@@ -228,10 +241,85 @@ public class MainActivity extends BridgeActivity {
                 webSettings.setMediaPlaybackRequiresUserGesture(false);
                 webSettings.setDomStorageEnabled(true);
                 webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(
+                        WebView view,
+                        WebResourceRequest request
+                    ) {
+                        WebResourceResponse blocked = interceptDisallowedLocalRequest(request);
+                        if (blocked != null) {
+                            return blocked;
+                        }
+                        return super.shouldInterceptRequest(view, request);
+                    }
+                });
+                installServiceWorkerGuard();
                 webView.postDelayed(this::syncSafeAreaCssVars, 150);
                 webView.postDelayed(this::syncSafeAreaCssVars, 600);
             }
         }
+    }
+
+    private void installServiceWorkerGuard() {
+        try {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(
+                new ServiceWorkerClient() {
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                        WebResourceResponse blocked = interceptDisallowedLocalRequest(request);
+                        if (blocked != null) {
+                            return blocked;
+                        }
+                        // ServiceWorker local-server interception is disabled; never delegate to
+                        // WebViewLocalServer directly.
+                        return null;
+                    }
+                }
+            );
+        } catch (Throwable ignored) {
+            // Defensive guard for WebView implementations lacking ServiceWorkerController.
+        }
+    }
+
+    @Nullable
+    private WebResourceResponse interceptDisallowedLocalRequest(
+        @Nullable WebResourceRequest request
+    ) {
+        if (request == null || request.getUrl() == null) return null;
+        Uri url = request.getUrl();
+        String host = url.getHost();
+        String bridgeHost = getBridge() != null ? getBridge().getHost() : "localhost";
+        boolean isLocalHost =
+            host != null
+                && ((bridgeHost != null && host.equalsIgnoreCase(bridgeHost))
+                    || "localhost".equalsIgnoreCase(host)
+                    || "127.0.0.1".equalsIgnoreCase(host));
+        if (!isLocalHost) {
+            return null;
+        }
+        if (!MiniBookFileAccessGuard.isAllowedWebViewLocalPath(
+            url.getEncodedPath(),
+            url.getPath(),
+            getFilesDir(),
+            MiniBookPlugin.getBooksExportRoot(getApplicationContext())
+        )) {
+            return buildForbiddenResponse();
+        }
+        return null;
+    }
+
+    private static WebResourceResponse buildForbiddenResponse() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-store");
+        return new WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            403,
+            "Forbidden",
+            headers,
+            new ByteArrayInputStream("Forbidden".getBytes(StandardCharsets.UTF_8))
+        );
     }
 
     @Override
