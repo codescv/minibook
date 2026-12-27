@@ -1246,6 +1246,8 @@ export interface OtaSyncResult {
   readonly error?: string;
 }
 
+export type OtaSyncPhase = 'idle' | 'checking' | 'downloading' | 'installing';
+
 export interface OtaStatus {
   readonly bundledVersion: string;
   readonly activeVersion: string;
@@ -1253,6 +1255,11 @@ export interface OtaStatus {
   readonly pendingVersion: string | null;
   readonly nativeBridgeVersion: number;
   readonly manifestUrl?: string;
+  readonly isSyncing?: boolean;
+  readonly syncPhase?: OtaSyncPhase;
+  readonly syncTargetVersion?: string | null;
+  readonly syncDownloadedBytes?: number | null;
+  readonly syncTotalBytes?: number | null;
 }
 
 export interface OtaHostApi {
@@ -1260,6 +1267,7 @@ export interface OtaHostApi {
   sync(options?: { readonly force?: boolean; readonly now?: number }): Promise<OtaSyncResult | null>;
   getStatus(): Promise<OtaStatus | null>;
   resetToBundled(): Promise<boolean>;
+  subscribeStatus?(listener: (status: OtaStatus) => void): () => void;
 }
 
 /** GitHub Release metadata for in-app Android APK updates (`codescv/minibook`). */

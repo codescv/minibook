@@ -19,11 +19,12 @@ import { useHostContext } from '../host/HostContext';
 import { useT } from '../i18n';
 import { stepEinkPct, useSpeechModelStatus } from '../speech/speech-model-store';
 import { computeEffectiveVolumeKeyPaging } from '../theme/theme-manager';
+import { getOtaSyncDisplay, mergePolledOtaStatus, subscribeHostOtaStatus } from '../app/ota';
 import { useUpdateStore } from '../updater/updater';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.21';
+export const APP_VERSION = '0.2.22';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 
@@ -82,16 +83,20 @@ export function SettingsScreen(): ReactElement {
       return;
     }
     let alive = true;
+    const unsubscribe = subscribeHostOtaStatus(host.ota, (status) => {
+      if (alive) setOtaStatus(status);
+    });
     void host.ota
       .getStatus()
       .then((status) => {
-        if (alive) setOtaStatus(status);
+        if (alive && status) {
+          setOtaStatus((prev) => mergePolledOtaStatus(prev, status));
+        }
       })
-      .catch(() => {
-        if (alive) setOtaStatus(null);
-      });
+      .catch(() => {});
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, [host]);
 
@@ -507,11 +512,38 @@ export function SettingsScreen(): ReactElement {
         >
           <span className="mb-feedback-row-text">
             <span>{t('versionAndLicenses', { v: activeAppVersion })}</span>
-            {otaStatus?.pendingVersion && (
-              <span className="mb-list-row-meta" data-testid="ota-pending-note">
-                {t('otaPendingNextLaunch', { version: otaStatus.pendingVersion })}
-              </span>
-            )}
+            {(() => {
+              const display = getOtaSyncDisplay(otaStatus);
+              if (!display) return null;
+              if (display.kind === 'pending') {
+                return (
+                  <span className="mb-list-row-meta" data-testid="ota-pending-note">
+                    {t('otaPendingNextLaunch', { version: display.version })}
+                  </span>
+                );
+              }
+              const label =
+                display.kind === 'checking'
+                  ? t('otaChecking')
+                  : display.version && display.percent != null
+                    ? t('otaUpdatingVersionProgress', {
+                        version: display.version,
+                        percent: display.percent,
+                      })
+                    : display.version
+                      ? t('otaUpdatingVersion', { version: display.version })
+                      : t('otaUpdating');
+              return (
+                <span
+                  className="mb-list-row-meta"
+                  data-testid="ota-updating-note"
+                  role="status"
+                  aria-live="polite"
+                >
+                  {label}
+                </span>
+              );
+            })()}
           </span>
           <span className="mb-list-row-meta">▸</span>
         </button>

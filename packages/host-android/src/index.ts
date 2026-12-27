@@ -14,8 +14,10 @@ export {
   notifyOtaAppReady,
   resetOtaClientState,
   resetOtaToBundled,
+  subscribeOtaStatus,
   syncOtaInBackground,
   type MiniBookOtaPlugin,
+  type OtaListenerHandle,
 } from './ota.js';
 export { NativeSpeechPlayer } from './speech/NativeSpeechPlayer.js';
 export {

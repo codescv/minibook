@@ -53,7 +53,14 @@ export function mountMiniBookApp(
 }
 
 export { App, type AppProps, AppErrorBoundary, type AppErrorBoundaryProps };
-export { initWebOta, OTA_BOOT_SYNC_DELAY_MS } from './app/ota';
+export {
+  getOtaSyncDisplay,
+  initWebOta,
+  mergePolledOtaStatus,
+  OTA_BOOT_SYNC_DELAY_MS,
+  subscribeHostOtaStatus,
+  type OtaSyncDisplay,
+} from './app/ota';
 export {
   DISMISSED_UPDATE_TAG_KEY,
   STARTUP_UPDATE_DELAY_MS,
