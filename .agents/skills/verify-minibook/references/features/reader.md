@@ -2,6 +2,7 @@
 feature: reader
 watches:
   - packages/ui/src/reader/ReaderScreen.tsx
+  - packages/ui/src/reader/clipboard.ts
   - packages/ui/src/reader/Chrome.tsx
   - packages/ui/src/reader/Paginator.ts
   - packages/ui/src/reader/SectionFrame.ts
@@ -29,6 +30,7 @@ watches:
 - In-frame highlight overlay: `data-testid="mb-highlight-overlay"`.
 - Sheet dismissal backdrop: `data-testid="sheet-backdrop"`.
 - Active frame: `iframe.mb-reader-frame[data-frame-role="active"]`.
+- Text selection action bar: `data-testid="reader-selection-bar"`, `data-testid="reader-selection-copy-btn"`, `data-testid="reader-selection-read-btn"`.
 
 ## Shortcuts & Gestures
 - `ArrowRight` / `PageDown` / `Space` advances page; `ArrowLeft` / `PageUp` / `Shift+Space` turns back.
@@ -39,6 +41,7 @@ watches:
 - Multicol geometry strictly obeys `Cw <= 34em`, even `G`, `padLeft == G/2`, `n * (Cw + G) == Vw` (1 col mobile/tablet, 2 cols wide desktop), and zero text rects bleed past `[G/2 - 1, Vw - G/2 + 1]`.
 - Toggling Chrome or `ReadAloudBar` causes zero reflow and zero line-break shift.
 - 4-layer CSP inside `SectionFrame` (`default-src 'none'; script-src 'none'; connect-src 'none'`) blocks all `<script>` tags and external tracking requests while rewriting internal resources (`mb-res:`) to `blob:` URLs.
+- Selection Copy falls back to `document.execCommand('copy')` when `navigator.clipboard.writeText` fails, reports success or failure reason via `.mb-notice-banner`, and preserves the selection if both copy paths fail.
 - Zero `console.error`, zero `pageerror`, and zero horizontal overflow on Reader and Contents sheets.
 
 ## Gotchas
@@ -47,6 +50,7 @@ watches:
 
 ## Source Anchors
 - `packages/ui/src/reader/ReaderScreen.tsx`
+- `packages/ui/src/reader/clipboard.ts`
 - `packages/ui/src/reader/Chrome.tsx`
 - `packages/ui/src/reader/Paginator.ts`
 - `packages/ui/src/reader/SectionFrame.ts`

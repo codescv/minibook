@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type DragEvent,
   type ReactElement,
@@ -69,10 +70,20 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
   const [books, setBooks] = useState<LibraryBook[]>([]);
   const [query, setQuery] = useState('');
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [removingBookId, setRemovingBookId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const removingBookIdRef = useRef<string | null>(null);
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth || 393 : 393,
     h: typeof window !== 'undefined' ? window.innerHeight || 852 : 852,
   }));
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const importer = useMemo(() => new ImportController(host), [host]);
 
@@ -160,6 +171,31 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
       void importer.importDroppedFiles(e.dataTransfer.files, isEink, () => {
         void reloadBooks();
       });
+    }
+  };
+
+  const handleConfirmRemove = async (bookId: string): Promise<void> => {
+    if (removingBookIdRef.current !== null) return;
+    removingBookIdRef.current = bookId;
+    setRemovingBookId(bookId);
+    try {
+      if (raActive && raBookId === bookId) {
+        readAloud.stop({ persistPosition: false });
+      }
+      await host.library.remove(bookId);
+      useRouteStore.getState().closeSheetWithRefresh(undefined, () => {
+        if (mountedRef.current) {
+          setConfirmRemoveId(null);
+        }
+      });
+      void reloadBooks();
+    } catch {
+      useRouteStore.getState().showNotice(t('removeBookFailed'));
+    } finally {
+      removingBookIdRef.current = null;
+      if (mountedRef.current) {
+        setRemovingBookId(null);
+      }
     }
   };
 
@@ -368,23 +404,17 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
                 <button
                   type="button"
                   className="mb-icon-btn mb-danger-text"
-                  onClick={() => {
-                    if (raActive && raBookId === infoBook.id) {
-                      readAloud.stop({ persistPosition: false });
-                    }
-                    void host.library.remove(infoBook.id).then(() => {
-                      useRouteStore.getState().closeSheetWithRefresh(undefined, () => {
-                        setConfirmRemoveId(null);
-                      });
-                      void reloadBooks();
-                    });
-                  }}
+                  data-testid="book-info-remove-confirm-btn"
+                  disabled={removingBookId !== null}
+                  aria-busy={removingBookId === infoBook.id || undefined}
+                  onClick={() => void handleConfirmRemove(infoBook.id)}
                 >
                   {t('removeConfirm')}
                 </button>
                 <button
                   type="button"
                   className="mb-icon-btn"
+                  disabled={removingBookId !== null}
                   onClick={() => setConfirmRemoveId(null)}
                 >
                   {t('cancel')}
@@ -394,6 +424,8 @@ export function LibraryScreen({ readAloud }: LibraryScreenProps): ReactElement {
               <button
                 type="button"
                 className="mb-list-row mb-danger-text"
+                data-testid="book-info-remove-btn"
+                disabled={removingBookId !== null}
                 onClick={() => setConfirmRemoveId(infoBook.id)}
               >
                 <span>{t('removeBook')}</span>

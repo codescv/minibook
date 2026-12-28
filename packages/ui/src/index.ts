@@ -142,6 +142,11 @@ export {
 export { QWEN_PRESETS, type QwenPresetItem } from './speech/VoiceSheet';
 export { AutoPageTurn, type AutoPageTurnViewAdapter } from './speech/AutoPageTurn';
 export {
+  copyTextViaExecCommand,
+  copyTextWithFallback,
+  type CopyTextResult,
+} from './reader/clipboard';
+export {
   computePaginationGeometry,
   Paginator,
   type PaginationGeometry,

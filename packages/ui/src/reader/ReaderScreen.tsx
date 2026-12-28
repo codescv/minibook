@@ -39,6 +39,7 @@ import { ReadAloudBar } from '../speech/ReadAloudBar';
 import { useReadAloudStore, type ReadAloudController } from '../speech/ReadAloudController';
 import { SleepTimerSheet, VoiceSheet } from '../speech/VoiceSheet';
 import { Chrome } from './Chrome';
+import { copyTextWithFallback } from './clipboard';
 import { computePaginationGeometry } from './Paginator';
 import { SectionFrameManager, type FilledFrameUnit } from './SectionFrame';
 import { AppearanceSheet } from './sheets/Appearance';
@@ -140,6 +141,9 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
   const [rightMarginPx, setRightMarginPx] = useState<number>(32);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [selectionState, setSelectionState] = useState<{ text: string; locator: Locator } | null>(null);
+  const [copyingSelection, setCopyingSelection] = useState(false);
+  const mountedRef = useRef(true);
+  const copyingSelectionRef = useRef(false);
   const [finishedScreen, setFinishedScreen] = useState<boolean>(false);
   const [backJump, setBackJump] = useState<{ locator: Locator; label: string } | null>(null);
   const [searchHighlight, setSearchHighlight] = useState<{
@@ -180,6 +184,13 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     }
     pendingAnchorRef.current = null;
     return readingAnchorRef.current;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -1226,6 +1237,34 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
     useRouteStore.getState().closeSheetWithRefresh(coveredHalf);
   }, []);
 
+  const handleCopySelection = useCallback(async (): Promise<void> => {
+    if (!selectionState || copyingSelectionRef.current) return;
+    copyingSelectionRef.current = true;
+    setCopyingSelection(true);
+    const textToCopy = selectionState.text;
+    try {
+      const result = await copyTextWithFallback(
+        textToCopy,
+        typeof document !== 'undefined' ? document : null,
+      );
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        frameManagerRef.current?.getActive()?.frameDoc.getSelection()?.removeAllRanges();
+        setSelectionState(null);
+        useRouteStore.getState().showNotice(t('copiedToClipboard'));
+      } else {
+        const reasonMsg =
+          result.reason === 'denied' ? t('copyFailedDenied') : t('copyFailedUnavailable');
+        useRouteStore.getState().showNotice(reasonMsg);
+      }
+    } finally {
+      copyingSelectionRef.current = false;
+      if (mountedRef.current) {
+        setCopyingSelection(false);
+      }
+    }
+  }, [selectionState, t]);
+
   const pagesLeft = Math.max(0, pageCount - pageIndex - 1);
   const cycleCaptionMode = (): void => {
     const order: readonly BarePageCaptionMode[] = ['pages-left', 'percent', 'hidden'];
@@ -1296,15 +1335,19 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
       )}
 
       {selectionState && (
-        <div className="mb-selection-bar" role="toolbar" aria-label={t('textSelectionActions')}>
+        <div
+          className="mb-selection-bar"
+          role="toolbar"
+          aria-label={t('textSelectionActions')}
+          data-testid="reader-selection-bar"
+        >
           <button
             type="button"
             className="mb-icon-btn"
-            onClick={() => {
-              void navigator.clipboard?.writeText(selectionState.text).catch(() => {});
-              activeUnit?.frameDoc.getSelection()?.removeAllRanges();
-              setSelectionState(null);
-            }}
+            disabled={copyingSelection}
+            aria-busy={copyingSelection || undefined}
+            onClick={() => void handleCopySelection()}
+            data-testid="reader-selection-copy-btn"
           >
             {t('copy')}
           </button>
@@ -1313,10 +1356,11 @@ export function ReaderScreen({ bookId, readAloud }: ReaderScreenProps): ReactEle
             className="mb-icon-btn"
             onClick={() => {
               const target = selectionState.locator;
-              activeUnit?.frameDoc.getSelection()?.removeAllRanges();
+              frameManagerRef.current?.getActive()?.frameDoc.getSelection()?.removeAllRanges();
               setSelectionState(null);
               handleStartReadAloud(target);
             }}
+            data-testid="reader-selection-read-btn"
           >
             {t('readFromHere')}
           </button>

@@ -366,4 +366,82 @@ describe('agent-feedback helpers & AgentFeedbackSheet UI', () => {
     mounted.unmount();
     container.remove();
   });
+
+  it('synchronously locks Send against same-frame double-clicks and unlocks cleanly after error or completion', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({
+      platform: 'android',
+      appVersion: '0.2.22',
+      initialSettings: { einkMode: 'off', uiLanguage: 'en' },
+    });
+
+    let resolveNative: ((res: { ok: boolean; mode: 'email' }) => void) | null = null;
+    let rejectNative: ((err: Error) => void) | null = null;
+    const sendSpy = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; mode: 'email' }>((resolve, reject) => {
+          resolveNative = resolve;
+          rejectNative = reject;
+        }),
+    );
+    host.device.sendFeedbackEmail = sendSpy;
+
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    await waitFor(() => expect(screen.getByTestId('settings-screen')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('open-agent-feedback-btn'));
+    await waitFor(() => expect(screen.getByTestId('agent-feedback-dialog')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByTestId('agent-feedback-email-input'), {
+      target: { value: 'agent@example.com' },
+    });
+    fireEvent.change(screen.getByTestId('agent-feedback-summary-input'), {
+      target: { value: 'Double tap guard' },
+    });
+
+    const sendBtn = screen.getByTestId('send-agent-feedback-btn') as HTMLButtonElement;
+    // Two synchronous clicks in the same frame before React disables the DOM button
+    act(() => {
+      sendBtn.click();
+      sendBtn.click();
+    });
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendBtn).toBeDisabled();
+    expect(sendBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Failure path: unlocks cleanly so user can retry
+    await act(async () => {
+      rejectNative!(new Error('No installed app'));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(sendBtn).not.toBeDisabled();
+    });
+    expect(screen.getByTestId('agent-feedback-inline-notice')).toHaveTextContent(
+      'No email app available',
+    );
+
+    // Retry with two rapid clicks -> still dispatches only once, then closes cleanly on resolve
+    act(() => {
+      sendBtn.click();
+      sendBtn.click();
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveNative!({ ok: true, mode: 'email' });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(useRouteStore.getState().activeSheet).toBeNull();
+    });
+
+    mounted.unmount();
+    container.remove();
+  });
 });

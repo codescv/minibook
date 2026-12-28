@@ -91,6 +91,69 @@ test.describe('@settings-and-feedback MiniBook Agent Feedback Sheet (Normal & E-
     expect(mailtoUrls[0]).toContain('mailto:agent@example.com?subject=');
   });
 
+  test('prevents duplicate feedback requests on rapid same-frame double-click of Send', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/?platform=android&eink=off');
+
+    await page.getByRole('button', { name: 'Settings' }).click();
+    await expect(page.getByTestId('settings-screen')).toBeVisible();
+    await page.getByTestId('open-agent-feedback-btn').click();
+    await expect(page.getByTestId('agent-feedback-dialog')).toBeVisible();
+
+    await page.getByTestId('agent-feedback-email-input').fill('agent@example.com');
+    await page.getByTestId('agent-feedback-summary-input').fill('Rapid double click guard');
+
+    // Wrap sendFeedbackEmail in an explicit deferred promise to simulate in-flight latency
+    await page.evaluate(() => {
+      const harness = (
+        window as Window & {
+          __minibookTestHarness?: {
+            host: {
+              feedbackEmailRequests: unknown[];
+              device: {
+                sendFeedbackEmail?: (req: unknown) => Promise<{ ok: boolean; mode: string }>;
+              };
+            };
+          };
+          __resolvePendingFeedback?: () => void;
+          __feedbackInvokeCount?: number;
+        }
+      ).__minibookTestHarness;
+      if (!harness?.host.device.sendFeedbackEmail) return;
+      const orig = harness.host.device.sendFeedbackEmail.bind(harness.host.device);
+      (window as Window & { __feedbackInvokeCount?: number }).__feedbackInvokeCount = 0;
+      harness.host.device.sendFeedbackEmail = (req: unknown) => {
+        (window as Window & { __feedbackInvokeCount?: number }).__feedbackInvokeCount =
+          ((window as Window & { __feedbackInvokeCount?: number }).__feedbackInvokeCount ?? 0) + 1;
+        return new Promise((resolve, reject) => {
+          (window as Window & { __resolvePendingFeedback?: () => void }).__resolvePendingFeedback =
+            () => {
+              void orig(req).then(resolve, reject);
+            };
+        });
+      };
+    });
+
+    // Fire two synchronous clicks in the same frame before React commits disabled state
+    await page.getByTestId('send-agent-feedback-btn').evaluate((btn) => {
+      (btn as HTMLButtonElement).click();
+      (btn as HTMLButtonElement).click();
+    });
+
+    await expect(page.getByTestId('send-agent-feedback-btn')).toBeDisabled();
+    const invokeCount = await page.evaluate(
+      () => (window as Window & { __feedbackInvokeCount?: number }).__feedbackInvokeCount ?? 0,
+    );
+    expect(invokeCount).toBe(1);
+
+    await page.evaluate(() => {
+      (window as Window & { __resolvePendingFeedback?: () => void }).__resolvePendingFeedback?.();
+    });
+    await expect(page.getByTestId('agent-feedback-dialog')).toHaveCount(0);
+  });
+
   test('renders Agent Feedback sheet cleanly in E-Ink mode with On/Off toggle group', async ({
     page,
   }) => {

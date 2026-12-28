@@ -65,6 +65,16 @@ export function AgentFeedbackSheet({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const summaryInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const sendingRef = useRef(false);
+  const readingImageRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -108,7 +118,7 @@ export function AgentFeedbackSheet({
     const input = e.currentTarget;
     const file = input.files?.[0];
     input.value = '';
-    if (!file) return;
+    if (!file || readingImageRef.current || sendingRef.current) return;
     if (file.type && !file.type.startsWith('image/')) {
       setInlineNotice(t('feedbackImageInvalid'));
       return;
@@ -117,22 +127,30 @@ export function AgentFeedbackSheet({
       setInlineNotice(t('feedbackImageTooLarge'));
       return;
     }
+    readingImageRef.current = true;
     setReadingImage(true);
     try {
       const picked = await readAgentFeedbackAttachment(file);
+      if (!mountedRef.current) return;
       setAttachment(picked);
       setSummaryError(null);
       setInlineNotice(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       recordWebDiag('FEEDBACK', `image read failed: ${msg}`);
-      setInlineNotice(msg);
+      if (mountedRef.current) {
+        setInlineNotice(msg);
+      }
     } finally {
-      setReadingImage(false);
+      readingImageRef.current = false;
+      if (mountedRef.current) {
+        setReadingImage(false);
+      }
     }
   };
 
   const handleSend = async (): Promise<void> => {
+    if (!open || sendingRef.current || readingImageRef.current) return;
     const trimmedEmail = email.trim();
     if (!isValidFeedbackEmail(trimmedEmail)) {
       setEmailError(t('feedbackEmailInvalid'));
@@ -145,36 +163,37 @@ export function AgentFeedbackSheet({
       return;
     }
 
-    const persisted = writeAgentFeedbackEmail(trimmedEmail);
-    setEmail(persisted);
-    setEmailError(null);
-    setSummaryError(null);
-    setInlineNotice(null);
-    onEmailChanged?.(persisted);
-
-    const isNativeMobile = host.info.platform === 'android' || host.info.platform === 'ios';
-    const shouldInvokeNative =
-      isNativeMobile &&
-      typeof host.device.sendFeedbackEmail === 'function' &&
-      (Boolean(attachment) || includeLogs);
-
-    const deviceHint = formatDeviceHint(host.info.device);
-    const feedback = buildAgentFeedbackEmail(
-      {
-        email: persisted,
-        summary,
-        details,
-        version: appVersion,
-        platform: host.info.platform,
-        ...(deviceHint ? { device: deviceHint } : {}),
-        includeLogs: shouldInvokeNative && includeLogs,
-        defaultSummary: t('feedbackDefaultSummary'),
-      },
-      attachment,
-    );
-
+    sendingRef.current = true;
     setSending(true);
     try {
+      const persisted = writeAgentFeedbackEmail(trimmedEmail);
+      setEmail(persisted);
+      setEmailError(null);
+      setSummaryError(null);
+      setInlineNotice(null);
+      onEmailChanged?.(persisted);
+
+      const isNativeMobile = host.info.platform === 'android' || host.info.platform === 'ios';
+      const shouldInvokeNative =
+        isNativeMobile &&
+        typeof host.device.sendFeedbackEmail === 'function' &&
+        (Boolean(attachment) || includeLogs);
+
+      const deviceHint = formatDeviceHint(host.info.device);
+      const feedback = buildAgentFeedbackEmail(
+        {
+          email: persisted,
+          summary,
+          details,
+          version: appVersion,
+          platform: host.info.platform,
+          ...(deviceHint ? { device: deviceHint } : {}),
+          includeLogs: shouldInvokeNative && includeLogs,
+          defaultSummary: t('feedbackDefaultSummary'),
+        },
+        attachment,
+      );
+
       let launched = false;
       let noticeText = t('feedbackLaunched');
 
@@ -222,9 +241,11 @@ export function AgentFeedbackSheet({
       }
 
       useRouteStore.getState().showNotice(noticeText);
-      setSummary('');
-      setDetails('');
-      setAttachment(undefined);
+      if (mountedRef.current) {
+        setSummary('');
+        setDetails('');
+        setAttachment(undefined);
+      }
       onClose(true);
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
@@ -232,10 +253,15 @@ export function AgentFeedbackSheet({
       const friendly = /no email app|no installed app|no application/i.test(raw)
         ? t('feedbackNoMailApp')
         : raw;
-      setInlineNotice(friendly);
+      if (mountedRef.current) {
+        setInlineNotice(friendly);
+      }
       useRouteStore.getState().showNotice(friendly);
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
@@ -370,6 +396,7 @@ export function AgentFeedbackSheet({
                   className="mb-icon-btn mb-feedback-chip-remove"
                   aria-label={t('feedbackRemoveImage')}
                   title={t('feedbackRemoveImage')}
+                  disabled={sending}
                   onClick={() => setAttachment(undefined)}
                   data-testid="agent-feedback-remove-image-btn"
                 >
@@ -425,6 +452,7 @@ export function AgentFeedbackSheet({
             type="button"
             className="mb-primary-btn mb-feedback-send-btn"
             disabled={sending || readingImage}
+            aria-busy={sending || undefined}
             onClick={() => void handleSend()}
             data-testid="send-agent-feedback-btn"
           >

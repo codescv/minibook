@@ -21,10 +21,60 @@ test.describe('@library Library Shelf & Book Info', () => {
       await assertNoHorizontalOverflow(desktop.page, 'library desktop light');
       await captureVibeScoutScreenshot(desktop.page, '01-library-desktop');
 
-      // Right-click opens Book Info sheet; Escape dismisses cleanly
+      // Right-click opens Book Info sheet; rapid double-click on confirm-remove invokes remove once & handles errors
       await firstCover.click({ button: 'right' });
       await expect(desktop.page.getByTestId('sheet-backdrop')).toBeVisible();
       await assertNoHorizontalOverflow(desktop.page, 'library book-info sheet');
+
+      await desktop.page.getByTestId('book-info-remove-btn').click();
+      const confirmRemoveBtn = desktop.page.getByTestId('book-info-remove-confirm-btn');
+      await expect(confirmRemoveBtn).toBeVisible();
+
+      // Intercept host.library.remove: first attempt fails, verifying single-call lock + notice + recovery
+      await desktop.page.evaluate(() => {
+        const w = window as Window & {
+          __minibookTestHarness?: {
+            host: { library: { remove: (id: string) => Promise<void> } };
+          };
+          __removeCallCount?: number;
+          __settleRemove?: (ok: boolean) => void;
+        };
+        const lib = w.__minibookTestHarness?.host.library;
+        if (!lib) return;
+        const origRemove = lib.remove.bind(lib);
+        w.__removeCallCount = 0;
+        lib.remove = (id: string) => {
+          w.__removeCallCount = (w.__removeCallCount ?? 0) + 1;
+          return new Promise<void>((resolve, reject) => {
+            w.__settleRemove = (ok: boolean) => {
+              if (ok) void origRemove(id).then(resolve, reject);
+              else reject(new Error('Disk busy'));
+            };
+          });
+        };
+      });
+
+      await confirmRemoveBtn.evaluate((btn) => {
+        (btn as HTMLButtonElement).click();
+        (btn as HTMLButtonElement).click();
+      });
+      await expect(confirmRemoveBtn).toBeDisabled();
+      expect(
+        await desktop.page.evaluate(
+          () => (window as Window & { __removeCallCount?: number }).__removeCallCount ?? 0,
+        ),
+      ).toBe(1);
+
+      await desktop.page.evaluate(() => {
+        (window as Window & { __settleRemove?: (ok: boolean) => void }).__settleRemove?.(false);
+      });
+      await expect(desktop.page.locator('.mb-notice-banner')).toContainText(
+        'Could not remove this book',
+      );
+      await expect(confirmRemoveBtn).toBeEnabled();
+
+      // Dismiss notice & Book Info cleanly with Escape
+      await desktop.page.getByRole('button', { name: 'Dismiss notice' }).click();
       await desktop.page.keyboard.press('Escape');
       await expect(desktop.page.getByTestId('sheet-backdrop')).toHaveCount(0);
 
@@ -133,6 +183,83 @@ test.describe('@reader @appearance-and-themes Reader Light & Dark Themes and Con
       await expect(contentsDialog).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(contentsDialog).toHaveCount(0);
+
+      // Selection Copy: falls back to execCommand when clipboard API is denied, shows notice, and preserves selection if both fail
+      const selectFirstSentence = async (): Promise<void> => {
+        await page.evaluate(() => {
+          const f = document.querySelector<HTMLIFrameElement>(
+            'iframe.mb-reader-frame[data-frame-role="active"]',
+          );
+          const fDoc = f?.contentDocument;
+          const p = fDoc?.querySelector('p');
+          if (!fDoc || !p?.firstChild) return;
+          const range = fDoc.createRange();
+          range.setStart(p.firstChild, 0);
+          range.setEnd(p.firstChild, Math.min(20, p.firstChild.textContent?.length ?? 0));
+          const sel = fDoc.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          fDoc.dispatchEvent(new Event('selectionchange'));
+        });
+      };
+
+      // Case 1: navigator.clipboard.writeText denied + execCommand fails -> failure reason shown, selection preserved
+      await page.evaluate(() => {
+        const w = window as Window & {
+          __execCopyCalls?: number;
+          __origExecCommand?: typeof document.execCommand;
+        };
+        w.__origExecCommand = document.execCommand.bind(document);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: () =>
+              Promise.reject(new DOMException('Write permission denied', 'NotAllowedError')),
+          },
+        });
+        w.__execCopyCalls = 0;
+        document.execCommand = (cmd: string) => {
+          if (cmd === 'copy') {
+            w.__execCopyCalls = (w.__execCopyCalls ?? 0) + 1;
+          }
+          return false;
+        };
+      });
+
+      await selectFirstSentence();
+      await expect(page.getByTestId('reader-selection-bar')).toBeVisible();
+      await page.getByTestId('reader-selection-copy-btn').click();
+      await expect(page.locator('.mb-notice-banner')).toContainText('clipboard permission was denied');
+      await expect(page.getByTestId('reader-selection-bar')).toBeVisible();
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __execCopyCalls?: number }).__execCopyCalls ?? 0,
+        ),
+      ).toBe(1);
+
+      // Case 2: navigator.clipboard.writeText denied + real Chromium execCommand('copy') fallback succeeds -> copies, clears selection, shows notice
+      await page.evaluate(() => {
+        const w = window as Window & {
+          __execCopyCalls?: number;
+          __origExecCommand?: typeof document.execCommand;
+        };
+        const orig = w.__origExecCommand!;
+        document.execCommand = (cmd: string, showUI?: boolean, value?: string) => {
+          if (cmd === 'copy') {
+            w.__execCopyCalls = (w.__execCopyCalls ?? 0) + 1;
+          }
+          return orig(cmd, showUI, value);
+        };
+      });
+      await page.getByTestId('reader-selection-copy-btn').click();
+      await expect(page.locator('.mb-notice-banner')).toContainText('Copied to clipboard');
+      await expect(page.getByTestId('reader-selection-bar')).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __execCopyCalls?: number }).__execCopyCalls ?? 0,
+        ),
+      ).toBe(2);
+      await assertNoHorizontalOverflow(page, 'reader selection copy notice');
 
       errors.assertZeroErrors('reader light/dark & contents');
     } finally {

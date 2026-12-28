@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_APP_SETTINGS } from '@minibook/core';
 import {
   computeKeyPolicyVolumePaging,
+  copyTextWithFallback,
   createMockPlatformHost,
   createMockSpeechPlayer,
   formatKokoroVoiceLabel,
@@ -934,5 +935,204 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
 
     mounted.unmount();
     container.remove();
+  });
+
+  it('synchronously locks Book Info confirm-remove against rapid double-clicks and handles errors with a notice', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({
+      platform: 'desktop',
+      initialSettings: { einkMode: 'on', uiLanguage: 'en' },
+    });
+
+    let resolveRemove: (() => void) | null = null;
+    let rejectRemove: ((err: Error) => void) | null = null;
+    const origRemove = host.library.remove.bind(host.library);
+    const removeSpy = vi.fn(
+      (id: string) =>
+        new Promise<void>((resolve, reject) => {
+          resolveRemove = () => {
+            void origRemove(id).then(resolve, reject);
+          };
+          rejectRemove = reject;
+        }),
+    );
+    host.library.remove = removeSpy;
+
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+    const tile = await screen.findByRole('button', { name: /A Tale of Two Cities/i });
+    fireEvent.contextMenu(tile);
+    expect(await screen.findByRole('dialog', { name: /Book info/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('book-info-remove-btn'));
+    const confirmBtn = screen.getByTestId('book-info-remove-confirm-btn') as HTMLButtonElement;
+
+    // Two synchronous clicks in the same frame before React re-renders disabled state
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+    expect(confirmBtn).toBeDisabled();
+    expect(confirmBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Rejection is caught cleanly with a friendly notice and unlocks the button for retry
+    await act(async () => {
+      rejectRemove!(new Error('Storage busy'));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(confirmBtn).not.toBeDisabled();
+    });
+    expect(useRouteStore.getState().noticeMessage).toBe(
+      'Could not remove this book. Please try again.',
+    );
+
+    // Retry with two rapid clicks -> still invokes remove only once, then closes sheet
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+    expect(confirmBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveRemove!();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(useRouteStore.getState().activeSheet).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /A Tale of Two Cities/i })).toBeNull();
+    });
+
+    mounted.unmount();
+    container.remove();
+  });
+
+  it('copies selection with execCommand fallback when clipboard API is denied and surfaces status notices', async () => {
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const origExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    try {
+      // 1. Direct helper checks across all fallback branches
+      const writeDenied = vi.fn(() =>
+        Promise.reject(new DOMException('Write permission denied', 'NotAllowedError')),
+      );
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: writeDenied },
+      });
+
+      const execOk = vi.fn(() => true);
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execOk,
+      });
+      const resFallback = await copyTextWithFallback('fallback text', document);
+      expect(resFallback).toEqual({ ok: true, method: 'execCommand' });
+      expect(writeDenied).toHaveBeenCalledWith('fallback text');
+      expect(execOk).toHaveBeenCalledWith('copy');
+      expect(useRouteStore.getState().textInputFocused).toBe(false);
+      expect(document.querySelectorAll('textarea')).toHaveLength(0);
+
+      const execFail = vi.fn(() => false);
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execFail,
+      });
+      const resDenied = await copyTextWithFallback('denied text', document);
+      expect(resDenied.ok).toBe(false);
+      if (!resDenied.ok) expect(resDenied.reason).toBe('denied');
+
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      const resUnavailable = await copyTextWithFallback('no clipboard', document);
+      expect(resUnavailable).toEqual({ ok: false, reason: 'unavailable' });
+
+      // 2. ReaderScreen selection bar integration: failure preserves selection + shows reason; fallback success copies + clears + notifies
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const host = createMockPlatformHost({
+        platform: 'desktop',
+        initialSettings: { einkMode: 'on', uiLanguage: 'en' },
+      });
+      const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+      act(() => {
+        useRouteStore.getState().openBook('b_dickens');
+      });
+      const iframe = await waitFor(() => {
+        const el = container.querySelector<HTMLIFrameElement>(
+          'iframe.mb-reader-frame[data-frame-role="active"]',
+        );
+        expect(el).not.toBeNull();
+        expect(el!.contentDocument?.querySelector('p')).toBeTruthy();
+        return el!;
+      });
+      const frameDoc = iframe.contentDocument!;
+      const textNode = frameDoc.querySelector('p')!.firstChild!;
+      const range = frameDoc.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 12);
+      const frameSel = frameDoc.getSelection()!;
+      frameSel.removeAllRanges();
+      frameSel.addRange(range);
+      act(() => {
+        frameDoc.dispatchEvent(new Event('selectionchange'));
+      });
+
+      const copyBtn = await screen.findByTestId('reader-selection-copy-btn');
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: writeDenied },
+      });
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execFail,
+      });
+
+      await act(async () => {
+        fireEvent.click(copyBtn);
+      });
+      expect(useRouteStore.getState().noticeMessage).toBe(
+        'Could not copy — clipboard permission was denied.',
+      );
+      // Selection bar and iframe selection are preserved when both copy methods fail
+      expect(screen.getByTestId('reader-selection-bar')).toBeInTheDocument();
+      expect(frameDoc.getSelection()?.toString().length).toBeGreaterThan(0);
+
+      // Now allow execCommand fallback -> succeeds, clears selection, closes toolbar, and notifies
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execOk,
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('reader-selection-copy-btn'));
+      });
+      expect(execOk).toHaveBeenCalledWith('copy');
+      expect(useRouteStore.getState().noticeMessage).toBe('Copied to clipboard');
+      expect(screen.queryByTestId('reader-selection-bar')).toBeNull();
+      expect(frameDoc.getSelection()?.rangeCount ?? 0).toBe(0);
+
+      mounted.unmount();
+      container.remove();
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, 'clipboard', origClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      }
+      if (origExecCommand) {
+        Object.defineProperty(document, 'execCommand', origExecCommand);
+      } else {
+        delete (document as unknown as { execCommand?: unknown }).execCommand;
+      }
+    }
   });
 });
