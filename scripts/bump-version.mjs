@@ -88,4 +88,16 @@ patchIfExists('packages/host-android/android/app/build.gradle', (gradle) =>
     .replace(/versionName\s+"[^"]+"/, `versionName "${nextVersion}"`),
 );
 
-console.log(`[bump-version] ${oldVersion} -> ${nextVersion} (Android versionCode ${nextVersionCode})`);
+patchIfExists('packages/host-ios/Config/MiniBook.xcconfig', (xc) =>
+  xc
+    .replace(/^MARKETING_VERSION\s*=\s*.+/m, `MARKETING_VERSION = ${nextVersion}`)
+    .replace(/^CURRENT_PROJECT_VERSION\s*=\s*\d+/m, `CURRENT_PROJECT_VERSION = ${nextVersionCode}`),
+);
+
+patchIfExists('packages/host-ios/MiniBook/Kit/Capacitor/CapacitorCorePlugins.swift', (src) =>
+  src
+    .replace(/public static let fallbackVersion = "[^"]+"/, `public static let fallbackVersion = "${nextVersion}"`)
+    .replace(/public static let fallbackBuild = "[^"]+"/, `public static let fallbackBuild = "${nextVersionCode}"`),
+);
+
+console.log(`[bump-version] ${oldVersion} -> ${nextVersion} (Android/iOS build ${nextVersionCode})`);

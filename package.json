@@ -1,7 +1,7 @@
 {
   "name": "minibook-monorepo",
   "private": true,
-  "version": "0.2.23",
+  "version": "0.2.24",
   "description": "MiniBook (Books) — minimalist cross-platform Ebook Reader (.epub, .azw3/KF8, .mobi, .fb2, .txt, .md) with Read Aloud (TTS) and Android E-Ink Mode. 100% TypeScript core, zero native Node addons.",
   "license": "MIT",
   "type": "module",
@@ -28,6 +28,8 @@
     "bump:version": "node scripts/bump-version.mjs",
     "build:apk": "pnpm --filter @minibook/host-android build:apk",
     "build:apk:ci": "pnpm --filter @minibook/host-android build:apk:ci",
+    "ios:prepare": "node scripts/prepare-ios.mjs",
+    "build:ipa": "bash scripts/build-ios.sh",
     "release:ota": "node scripts/release-ota.mjs"
   },
   "devDependencies": {

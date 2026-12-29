@@ -1,6 +1,6 @@
 /**
- * Capacitor `PlatformHost` implementation shared by Android (`dev.minibook.app`) and
- * iOS (`com.google.experimental.chii.minibook`) (`ARCHITECTURE.md` §3, §3.2, §3.3, §7.2, §8.4, §9, §10).
+ * Capacitor `PlatformHost` implementation shared by Android and iOS (`dev.minibook.app`)
+ * (`ARCHITECTURE.md` §3, §3.2, §3.3, §7.2, §8.4, §9, §10).
  */
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import {
@@ -67,7 +67,7 @@ import { FileLibraryStore } from './storage/FileLibraryStore.js';
 import { PluginByteSource } from './storage/PluginByteSource.js';
 import { base64ToBytes, bytesToBase64 } from './storage/base64.js';
 
-export const CAPACITOR_HOST_VERSION = '0.2.23';
+export const CAPACITOR_HOST_VERSION = '0.2.24';
 
 const SPEECH_CACHE_INDEX_PATH = 'speech-cache-index.json';
 const SPEECH_CACHE_SOFT_CAP_BYTES = 180 * 1024 * 1024; // < 200 MB native cap

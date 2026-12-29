@@ -26,7 +26,7 @@
   - **Cross-Platform Local Neural Runtimes**:
     - **Mac / PC Web App (`@minibook/host-node`)**: `onnxruntime-web` in a Web Worker (`kokoro.worker.ts`) trying WebGPU first and falling back to multi-threaded WASM SIMD (`model.onnx` fp32), served with COOP/COEP/CORP isolation and `'wasm-unsafe-eval'` CSP.
     - **Android (`@minibook/host-android`)**: `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` (`KokoroOnnxBackend` + `KokoroSynthQueue` on a dedicated `HandlerThread` inside `ReadAloudService` over `model_quantized.onnx`) with a 45 s / 12-utterance lookahead queue.
-    - **iOS (`//experimental/users/chii/ios/minibook`)**: 7-stage `FluidInference/kokoro-82m-coreml` (`ANE-zh`) Core ML pipeline on a serial background `DispatchQueue` with 16 KB page-padded `MLMultiArray` buffers.
+    - **iOS (`packages/host-ios`)**: 7-stage `FluidInference/kokoro-82m-coreml` (`ANE-zh`) Core ML pipeline on a serial background `DispatchQueue` with 16 KB page-padded `MLMultiArray` buffers.
   - **CN-Resilient Resumable Model Downloader**: Automatic `huggingface.co` <-> `hf-mirror.com` (plus custom mirror) fallback, strict redirect host-suffix allowlist (`huggingface.co`, `hf-mirror.com`, `*.hf.co`, `*.huggingface.co`, `*.hf-mirror.com`), HTTP 206 `Range` `.part` pause/resume/cancel, and streaming SHA-256 verification against `kokoro-manifest.json`.
 - **Local / LAN GPU Server (`QwenSpeechProvider` — `Qwen3-TTS` & `mlx-audio`)**:
   - Connects to local or LAN GPU speech servers across `mlx-audio` (`/v1/audio/speech`), `vllm-omni`, and `qwen-native` (`/synthesize` with `>30s` sentence splitting and WAV concatenation), with 1-tap `Test` and optional `qwen-api-key` host secret storage.
@@ -66,7 +66,9 @@ minibook/
 ├── e2e/                     # Playwright Chromium E2E suite (multicol geometry, 4-layer CSP, 2-colour E-Ink histogram)
 ├── scripts/
 │   ├── check-native-deps.mjs # Verifies 0 native .node / node-gyp addons in runtime dependency tree
-│   ├── bump-version.mjs      # Synchronizes package versions + Android versionCode/versionName
+│   ├── bump-version.mjs      # Synchronizes package versions + Android/iOS version codes
+│   ├── prepare-ios.mjs       # Builds WebBundle/ for packages/host-ios/MiniBook.xcodeproj
+│   ├── build-ios.sh          # Exports signed .ipa from packages/host-ios (macOS + Xcode 16+)
 │   └── mac-gpu-tts-server.sh # One-command Apple Silicon Metal GPU mlx-audio TTS server launcher
 └── packages/
     ├── core/                # @minibook/core — Pure TypeScript (0 DOM / Node / platform globals):
@@ -75,11 +77,11 @@ minibook/
     │                        #   ReadAloudController, WebSpeechPlayer, E-Ink PagedList/RefreshController, EN/zh-CN/JA i18n
     ├── host-node/           # @minibook/host-node — Loopback Hono server (127.0.0.1), built-in node:sqlite (WAL),
     │                        #   HTTP 206 Partial Content Range streaming, allowlisted TTS proxy & RestPlatformHost
-    └── host-android/        # @minibook/host-android — Capacitor 8 Android APK (dev.minibook.app, Books),
-                             #   bounded RandomAccessFile fs.read, Media3 ReadAloudService, EinkDetector & KeyPolicy
+    ├── host-android/        # @minibook/host-android — Capacitor 8 Android APK (dev.minibook.app, Books),
+    │                        #   bounded RandomAccessFile fs.read, Media3 ReadAloudService, EinkDetector & KeyPolicy
+    └── host-ios/            # Self-contained single-target Xcode project (dev.minibook.app, Books),
+                             #   Capacitor-compatible WKWebView bridge, Core ML Kokoro-82M & VibeOtaKit
 ```
-
-*(Internal Google3 iOS Capacitor 8 host lives at `//experimental/users/chii/ios/minibook`, pairing `:MiniBookCore`, `:MiniBookSpeech`, `:MiniBookCapacitor`, and `:MiniBookApp` over `capacitor://localhost` with the exact production `packages/host-android/www` bundle.)*
 
 ---
 
