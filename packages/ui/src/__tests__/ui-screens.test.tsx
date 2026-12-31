@@ -483,7 +483,13 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
     expect(screen.getByDisplayValue(/Qwen3-TTS-12Hz-1\.7B/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('qwen-test-btn'));
-    expect(await screen.findByTestId('qwen-test-status')).toHaveTextContent(/OK ·/i);
+    expect(screen.getByTestId('qwen-test-btn')).toBeDisabled();
+    expect(screen.getByTestId('qwen-test-btn')).toHaveClass('mb-secondary-btn');
+    expect(screen.getByTestId('qwen-test-status')).toHaveTextContent(/Testing/i);
+    await waitFor(() => {
+      expect(screen.getByTestId('qwen-test-status')).toHaveTextContent(/OK ·/i);
+    });
+    expect(screen.getByTestId('qwen-test-btn')).not.toBeDisabled();
 
     fireEvent.change(screen.getByTestId('qwen-url-input'), {
       target: { value: 'http://192.168.1.20:8000' },
@@ -493,6 +499,7 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
       expect(useReadAloudStore.getState().voice?.kind).toBe('qwen');
       expect(useReadAloudStore.getState().voice?.voiceId).toBe('Vivian');
     });
+    expect(screen.getByTestId('qwen-clear-btn')).toHaveClass('mb-danger-text', 'mb-danger-btn');
 
     // 3. Server tab -> OpenAI API sub-tab: descriptive placeholders + Save & Use activates openai immediately!
     fireEvent.click(screen.getByRole('tab', { name: 'OpenAI API' }));
@@ -517,6 +524,7 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
         model: 'tts-1',
       });
     });
+    expect(screen.getByTestId('openai-clear-btn')).toHaveClass('mb-danger-text', 'mb-danger-btn');
 
     mounted.unmount();
     container.remove();
@@ -1134,5 +1142,195 @@ describe('Screens, 11-Row Settings Capability Gating, Back Stack & KeyPolicy', (
         delete (document as unknown as { execCommand?: unknown }).execCommand;
       }
     }
+  });
+
+  it('synchronously locks Qwen Test connection against rapid double-clicks and invalidates stale responses on edit', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({
+      platform: 'desktop',
+      initialSettings: { einkMode: 'on', uiLanguage: 'en' },
+    });
+
+    interface PendingSynth {
+      readonly url: string | undefined;
+      readonly signal: AbortSignal | undefined;
+      readonly resolve: (res: {
+        audio: Uint8Array;
+        mimeType: string;
+        marks: [];
+        synthMs: number;
+        durationMs: number;
+      }) => void;
+      readonly reject: (err: Error) => void;
+    }
+    const pending: PendingSynth[] = [];
+    const synthSpy = vi.fn(
+      (req: { baseUrl?: string }, signal?: AbortSignal) =>
+        new Promise<{
+          audio: Uint8Array;
+          mimeType: string;
+          marks: [];
+          synthMs: number;
+          durationMs: number;
+        }>((resolve, reject) => {
+          pending.push({ url: req.baseUrl, signal, resolve, reject });
+        }),
+    );
+    host.speech.synthesize = synthSpy as unknown as typeof host.speech.synthesize;
+
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+    act(() => {
+      useRouteStore.getState().openBook('b_dickens');
+    });
+    await waitFor(() => {
+      expect(container.querySelector('iframe.mb-reader-frame')).not.toBeNull();
+    });
+    act(() => {
+      useRouteStore.getState().setChromeOpen(true);
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Read aloud' }));
+    fireEvent.click(await screen.findByTestId('tts-bar-voice-btn'));
+    fireEvent.click(screen.getByRole('tab', { name: 'Server' }));
+
+    const urlInput = await screen.findByTestId('qwen-url-input');
+    const testBtn = screen.getByTestId('qwen-test-btn') as HTMLButtonElement;
+    expect(testBtn).toHaveClass('mb-secondary-btn');
+
+    // 1. Enter unreachable URL and fire two synchronous clicks in the same frame
+    fireEvent.change(urlInput, { target: { value: 'http://10.255.255.1:8000' } });
+    act(() => {
+      testBtn.click();
+      testBtn.click();
+    });
+    expect(synthSpy).toHaveBeenCalledTimes(1);
+    expect(pending[0]?.url).toBe('http://10.255.255.1:8000');
+    expect(testBtn).toBeDisabled();
+    expect(testBtn).toHaveAttribute('aria-busy', 'true');
+    expect(testBtn).toHaveTextContent('Testing…');
+    expect(screen.getByTestId('qwen-test-status')).toHaveTextContent('Testing…');
+
+    // 2. Edit URL while request #1 is in flight -> aborts #1, clears status, unlocks Test button immediately
+    fireEvent.change(urlInput, { target: { value: 'http://127.0.0.1:8000' } });
+    expect(pending[0]?.signal?.aborted).toBe(true);
+    expect(testBtn).not.toBeDisabled();
+    expect(testBtn).toHaveTextContent('Test connection');
+    expect(screen.queryByTestId('qwen-test-status')).toBeNull();
+
+    // 3. Re-test valid URL -> #2 resolves cleanly
+    act(() => {
+      testBtn.click();
+      testBtn.click();
+    });
+    expect(synthSpy).toHaveBeenCalledTimes(2);
+    expect(pending[1]?.url).toBe('http://127.0.0.1:8000');
+    expect(testBtn).toBeDisabled();
+
+    await act(async () => {
+      pending[1]!.resolve({
+        audio: new Uint8Array([1, 2, 3]),
+        mimeType: 'audio/wav',
+        marks: [],
+        synthMs: 300,
+        durationMs: 1000,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('qwen-test-status')).toHaveTextContent(
+      'OK · 0.3 s for 1.0 s of audio',
+    );
+    expect(testBtn).not.toBeDisabled();
+
+    // 4. Stale request #1 rejects AFTER #2 succeeded -> must NOT overwrite the newer success status
+    await act(async () => {
+      pending[0]!.reject(new Error('ETIMEDOUT'));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('qwen-test-status')).toHaveTextContent(
+      'OK · 0.3 s for 1.0 s of audio',
+    );
+    expect(testBtn).not.toBeDisabled();
+
+    // 5. Save & Use reveals bordered Clear button, and clicking Clear resets test status
+    fireEvent.click(screen.getByTestId('qwen-save-btn'));
+    const clearBtn = await screen.findByTestId('qwen-clear-btn');
+    expect(clearBtn).toHaveClass('mb-danger-text', 'mb-danger-btn');
+    fireEvent.click(clearBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('qwen-test-status')).toBeNull();
+    });
+
+    mounted.unmount();
+    container.remove();
+  });
+
+  it('synchronously locks Settings Clear cache against rapid double-clicks and shows an error notice on failure', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const host = createMockPlatformHost({
+      platform: 'desktop',
+      initialSettings: { einkMode: 'off', uiLanguage: 'en' },
+    });
+
+    let resolveClear: (() => void) | null = null;
+    let rejectClear: ((err: Error) => void) | null = null;
+    const origClear = host.speech.clearCache.bind(host.speech);
+    const clearSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          resolveClear = () => {
+            void origClear().then(resolve, reject);
+          };
+          rejectClear = reject;
+        }),
+    );
+    host.speech.clearCache = clearSpy;
+
+    const mounted = mountMiniBookApp(container, host, createMockSpeechPlayer());
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    const clearBtn = (await screen.findByTestId('settings-clear-cache-btn')) as HTMLButtonElement;
+
+    // Two synchronous clicks in the same frame before React commits disabled state
+    act(() => {
+      clearBtn.click();
+      clearBtn.click();
+    });
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(clearBtn).toBeDisabled();
+    expect(clearBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Failure surfaces non-modal notice banner and unlocks button for retry
+    await act(async () => {
+      rejectClear!(new Error('Disk I/O error'));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(clearBtn).not.toBeDisabled();
+    });
+    expect(useRouteStore.getState().noticeMessage).toBe(
+      'Could not clear cache. Please try again.',
+    );
+    expect(container.querySelector('.mb-notice-banner')).toHaveTextContent(
+      'Could not clear cache. Please try again.',
+    );
+
+    // Retry with two rapid clicks -> still invokes clearCache only once, then hides button on success
+    act(() => {
+      clearBtn.click();
+      clearBtn.click();
+    });
+    expect(clearSpy).toHaveBeenCalledTimes(2);
+    expect(clearBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveClear!();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('settings-clear-cache-btn')).toBeNull();
+    });
+
+    mounted.unmount();
+    container.remove();
   });
 });

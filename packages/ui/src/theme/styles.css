@@ -1630,6 +1630,20 @@ body,
   gap: 4px;
 }
 
+.mb-server-actions-row {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.mb-server-actions-row .mb-library-actions {
+  flex-wrap: wrap;
+}
+
+.mb-server-actions-row .mb-primary-btn {
+  padding: 0 16px;
+  white-space: nowrap;
+}
+
 .mb-voice-section-label {
   font-size: var(--mb-ui-caption-size);
   font-weight: var(--mb-ui-label-weight);
@@ -1784,6 +1798,24 @@ body,
   text-decoration: underline;
 }
 
+.mb-secondary-btn {
+  padding: 0 14px;
+  background-color: var(--mb-bg-control);
+  border: var(--mb-border-width) solid var(--mb-line);
+  border-radius: var(--mb-radius);
+  color: var(--mb-fg);
+  font-size: var(--mb-ui-body-size);
+  font-weight: var(--mb-ui-label-weight);
+  white-space: nowrap;
+}
+
+:root[data-eink="1"] .mb-secondary-btn,
+:root[data-eink="true"] .mb-secondary-btn {
+  background-color: var(--mb-bg);
+  border: var(--mb-border-width) solid var(--mb-line);
+  color: var(--mb-fg);
+}
+
 .mb-danger-btn {
   padding: 0 14px;
   background-color: var(--mb-bg-control);
@@ -1792,6 +1824,7 @@ body,
   color: var(--mb-danger);
   font-size: var(--mb-ui-body-size);
   font-weight: var(--mb-ui-label-weight);
+  white-space: nowrap;
 }
 
 :root[data-eink="1"] .mb-danger-btn,

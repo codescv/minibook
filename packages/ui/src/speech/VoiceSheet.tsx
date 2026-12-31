@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   KOKORO_CURATED_VOICES,
   KOKORO_DEFAULT_VOICES,
@@ -175,6 +175,7 @@ export function VoiceSheet({
   const [qwenRefAudio, setQwenRefAudio] = useState(settings.qwenServer?.refAudio ?? '');
   const [qwenRefText, setQwenRefText] = useState(settings.qwenServer?.refText ?? '');
   const [qwenTestStatus, setQwenTestStatus] = useState<string | null>(null);
+  const [qwenTesting, setQwenTesting] = useState<boolean>(false);
 
   // OpenAI-compatible Server draft state
   const [srvUrl, setSrvUrl] = useState(settings.customSpeechServer?.baseUrl ?? '');
@@ -182,15 +183,35 @@ export function VoiceSheet({
   const [srvVoice, setSrvVoice] = useState(settings.customSpeechServer?.voice ?? 'alloy');
   const [srvApiKey, setSrvApiKey] = useState('');
 
+  const mountedRef = useRef(true);
+  const qwenTestingRef = useRef(false);
+  const qwenTestSeqRef = useRef(0);
+  const qwenTestAbortRef = useRef<AbortController | null>(null);
   const wasOpenRef = useRef(false);
 
+  const invalidateQwenTest = useCallback((resetState = true): void => {
+    qwenTestSeqRef.current += 1;
+    if (qwenTestAbortRef.current) {
+      qwenTestAbortRef.current.abort();
+      qwenTestAbortRef.current = null;
+    }
+    qwenTestingRef.current = false;
+    if (resetState && mountedRef.current) {
+      setQwenTesting(false);
+      setQwenTestStatus(null);
+    }
+  }, []);
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      invalidateQwenTest(false);
       if (deleteTimerRef.current !== null) {
         clearTimeout(deleteTimerRef.current);
       }
     };
-  }, []);
+  }, [invalidateQwenTest]);
 
   useEffect(() => {
     setConfirmingDelete(false);
@@ -250,12 +271,14 @@ export function VoiceSheet({
         setQwenRefText('');
         setShowCloneFields(false);
       }
-      setQwenTestStatus(null);
+      invalidateQwenTest();
 
       setSrvUrl(settings.customSpeechServer?.baseUrl ?? '');
       setSrvModel(settings.customSpeechServer?.model ?? 'tts-1');
       setSrvVoice(settings.customSpeechServer?.voice ?? 'alloy');
       setSrvApiKey('');
+    } else if (!open && wasOpenRef.current) {
+      invalidateQwenTest();
     }
     wasOpenRef.current = open;
   }, [
@@ -266,6 +289,7 @@ export function VoiceSheet({
     settings.qwenServer,
     settings.customSpeechServer,
     settings.edgeVoicesEnabled,
+    invalidateQwenTest,
   ]);
 
   useEffect(() => {
@@ -339,18 +363,70 @@ export function VoiceSheet({
     updateSettings,
   ]);
 
-  const applyQwenPreset = (nextIdx: number): void => {
-    const wrapped = (nextIdx + QWEN_PRESETS.length) % QWEN_PRESETS.length;
-    const preset = QWEN_PRESETS[wrapped]!;
-    setQwenPresetIdx(wrapped);
-    setQwenProtocol(preset.protocol);
-    setQwenModel(preset.model);
-    setQwenVoice(preset.voice);
-    if (!qwenUrl.trim() || qwenUrl.startsWith('http://127.0.0.1:')) {
-      setQwenUrl(preset.defaultUrl);
+  const applyQwenPreset = useCallback(
+    (nextIdx: number): void => {
+      const wrapped = (nextIdx + QWEN_PRESETS.length) % QWEN_PRESETS.length;
+      const preset = QWEN_PRESETS[wrapped]!;
+      setQwenPresetIdx(wrapped);
+      setQwenProtocol(preset.protocol);
+      setQwenModel(preset.model);
+      setQwenVoice(preset.voice);
+      if (!qwenUrl.trim() || qwenUrl.startsWith('http://127.0.0.1:')) {
+        setQwenUrl(preset.defaultUrl);
+      }
+      invalidateQwenTest();
+    },
+    [qwenUrl, invalidateQwenTest],
+  );
+
+  const handleTestQwenConnection = useCallback((): void => {
+    if (qwenTestingRef.current) return;
+    qwenTestingRef.current = true;
+    const seq = ++qwenTestSeqRef.current;
+    if (qwenTestAbortRef.current) {
+      qwenTestAbortRef.current.abort();
     }
-    setQwenTestStatus(null);
-  };
+    const abortController = new AbortController();
+    qwenTestAbortRef.current = abortController;
+    setQwenTesting(true);
+    setQwenTestStatus(t('testingConnection'));
+
+    const targetUrl = qwenUrl.trim() || 'http://127.0.0.1:8000';
+    const targetVoice = qwenVoice.trim() || 'Vivian';
+    const targetModel = qwenModel.trim() || QWEN_PRESETS[0]!.model;
+    void (async () => {
+      try {
+        const res = await host.speech.synthesize(
+          {
+            engine: 'qwen',
+            voiceId: targetVoice,
+            model: targetModel,
+            text: '你好，世界。Hello world.',
+            lang: 'zh-CN',
+            baseUrl: targetUrl,
+          },
+          abortController.signal,
+        );
+        if (!mountedRef.current || qwenTestSeqRef.current !== seq) return;
+        const genSec = (Math.max(100, res.synthMs) / 1000).toFixed(1);
+        const durSec = (Math.max(500, res.durationMs ?? 1600) / 1000).toFixed(1);
+        setQwenTestStatus(t('testOk', { gen: genSec, dur: durSec }));
+      } catch {
+        if (!mountedRef.current || qwenTestSeqRef.current !== seq) return;
+        setQwenTestStatus(t('errNoConnection'));
+      } finally {
+        if (qwenTestSeqRef.current === seq) {
+          qwenTestingRef.current = false;
+          if (qwenTestAbortRef.current === abortController) {
+            qwenTestAbortRef.current = null;
+          }
+          if (mountedRef.current) {
+            setQwenTesting(false);
+          }
+        }
+      }
+    })();
+  }, [host, qwenModel, qwenUrl, qwenVoice, t]);
 
   const backendBadge = formatModelBackendBadge(
     modelStatus,
@@ -993,7 +1069,10 @@ export function VoiceSheet({
               { value: 'openai', label: t('serverTabOpenAi') },
               { value: 'edge', label: t('serverTabEdge') },
             ]}
-            onChange={(next) => setServerSubTab(next)}
+            onChange={(next) => {
+              if (next !== 'qwen') invalidateQwenTest();
+              setServerSubTab(next);
+            }}
           />
         </div>
       ),
@@ -1049,7 +1128,10 @@ export function VoiceSheet({
               placeholder={t('qwenUrlPlaceholder')}
               aria-label={t('serverUrl')}
               value={qwenUrl}
-              onChange={(e) => setQwenUrl(e.target.value)}
+              onChange={(e) => {
+                setQwenUrl(e.target.value);
+                invalidateQwenTest();
+              }}
             />
           </label>
         ),
@@ -1068,7 +1150,10 @@ export function VoiceSheet({
                 { value: 'qwen-native', label: 'qwen-tts' },
                 { value: 'vllm-omni', label: 'vLLM-Omni' },
               ]}
-              onChange={(nextProto) => setQwenProtocol(nextProto)}
+              onChange={(nextProto) => {
+                setQwenProtocol(nextProto);
+                invalidateQwenTest();
+              }}
             />
             <div className="mb-field-caption">{protocolHint}</div>
           </div>
@@ -1088,7 +1173,10 @@ export function VoiceSheet({
               placeholder={t('qwenModelPlaceholder')}
               aria-label={t('modelName')}
               value={qwenModel}
-              onChange={(e) => setQwenModel(e.target.value)}
+              onChange={(e) => {
+                setQwenModel(e.target.value);
+                invalidateQwenTest();
+              }}
             />
           </label>
         ),
@@ -1107,7 +1195,10 @@ export function VoiceSheet({
               placeholder={t('qwenVoicePlaceholder')}
               aria-label={t('voiceName')}
               value={qwenVoice}
-              onChange={(e) => setQwenVoice(e.target.value)}
+              onChange={(e) => {
+                setQwenVoice(e.target.value);
+                invalidateQwenTest();
+              }}
             />
           </label>
         ),
@@ -1126,7 +1217,10 @@ export function VoiceSheet({
               placeholder={t('qwenInstructPlaceholder')}
               aria-label={t('styleInstruction')}
               value={qwenInstruct}
-              onChange={(e) => setQwenInstruct(e.target.value)}
+              onChange={(e) => {
+                setQwenInstruct(e.target.value);
+                invalidateQwenTest();
+              }}
             />
           </label>
         ),
@@ -1164,7 +1258,10 @@ export function VoiceSheet({
                 placeholder={t('qwenRefAudioPlaceholder')}
                 aria-label={t('referenceAudio')}
                 value={qwenRefAudio}
-                onChange={(e) => setQwenRefAudio(e.target.value)}
+                onChange={(e) => {
+                  setQwenRefAudio(e.target.value);
+                  invalidateQwenTest();
+                }}
               />
             </label>
           ),
@@ -1183,7 +1280,10 @@ export function VoiceSheet({
                 placeholder={t('qwenRefTextPlaceholder')}
                 aria-label={t('referenceText')}
                 value={qwenRefText}
-                onChange={(e) => setQwenRefText(e.target.value)}
+                onChange={(e) => {
+                  setQwenRefText(e.target.value);
+                  invalidateQwenTest();
+                }}
               />
             </label>
           ),
@@ -1194,36 +1294,17 @@ export function VoiceSheet({
         key: 'qwen-actions',
         render: () => (
           <div className="mb-server-actions-wrap">
-            <div className="mb-sheet-row">
+            <div className="mb-sheet-row mb-server-actions-row">
               <div className="mb-library-actions">
                 <button
                   type="button"
-                  className="mb-icon-btn"
+                  className="mb-icon-btn mb-secondary-btn"
                   data-testid="qwen-test-btn"
-                  onClick={() => {
-                    const targetUrl = qwenUrl.trim() || 'http://127.0.0.1:8000';
-                    const targetVoice = qwenVoice.trim() || 'Vivian';
-                    const targetModel = qwenModel.trim() || QWEN_PRESETS[0]!.model;
-                    void (async () => {
-                      try {
-                        const res = await host.speech.synthesize({
-                          engine: 'qwen',
-                          voiceId: targetVoice,
-                          model: targetModel,
-                          text: '你好，世界。Hello world.',
-                          lang: 'zh-CN',
-                          baseUrl: targetUrl,
-                        });
-                        const genSec = (Math.max(100, res.synthMs) / 1000).toFixed(1);
-                        const durSec = (Math.max(500, res.durationMs ?? 1600) / 1000).toFixed(1);
-                        setQwenTestStatus(t('testOk', { gen: genSec, dur: durSec }));
-                      } catch {
-                        setQwenTestStatus(t('errNoConnection'));
-                      }
-                    })();
-                  }}
+                  disabled={qwenTesting}
+                  aria-busy={qwenTesting || undefined}
+                  onClick={handleTestQwenConnection}
                 >
-                  {t('testConnection')}
+                  {qwenTesting ? t('testingConnection') : t('testConnection')}
                 </button>
                 <button
                   type="button"
@@ -1241,6 +1322,9 @@ export function VoiceSheet({
                       voiceId: finalVoice,
                       model: finalModel,
                     };
+                    if (effectiveUrl !== qwenUrl) {
+                      invalidateQwenTest();
+                    }
                     setQwenUrl(effectiveUrl);
                     void updateSettings({
                       qwenServer: {
@@ -1267,9 +1351,10 @@ export function VoiceSheet({
               {settings.qwenServer && (
                 <button
                   type="button"
-                  className="mb-icon-btn mb-danger-text"
+                  className="mb-icon-btn mb-danger-text mb-danger-btn"
                   data-testid="qwen-clear-btn"
                   onClick={() => {
+                    invalidateQwenTest();
                     void updateSettings({ qwenServer: null });
                     setQwenUrl('');
                     if (selectedVoice?.kind === 'qwen') {
@@ -1282,7 +1367,12 @@ export function VoiceSheet({
               )}
             </div>
             {qwenTestStatus && (
-              <div className="mb-list-row-meta" role="status" data-testid="qwen-test-status">
+              <div
+                className="mb-list-row-meta"
+                role="status"
+                aria-live="polite"
+                data-testid="qwen-test-status"
+              >
                 {qwenTestStatus}
               </div>
             )}
@@ -1381,7 +1471,7 @@ export function VoiceSheet({
       rows.push({
         key: 'openai-actions',
         render: () => (
-          <div className="mb-sheet-row">
+          <div className="mb-sheet-row mb-server-actions-row">
             <button
               type="button"
               className="mb-primary-btn"
@@ -1419,7 +1509,7 @@ export function VoiceSheet({
             {settings.customSpeechServer && (
               <button
                 type="button"
-                className="mb-icon-btn mb-danger-text"
+                className="mb-icon-btn mb-danger-text mb-danger-btn"
                 data-testid="openai-clear-btn"
                 onClick={() => {
                   void host.settings.setSecret('openai-api-key', null);
@@ -1556,6 +1646,10 @@ export function VoiceSheet({
     qwenRefAudio,
     qwenRefText,
     qwenTestStatus,
+    qwenTesting,
+    applyQwenPreset,
+    handleTestQwenConnection,
+    invalidateQwenTest,
     srvUrl,
     srvModel,
     srvVoice,
@@ -1614,7 +1708,10 @@ export function VoiceSheet({
           label={t('voice')}
           value={activeTab}
           options={categoryOptions}
-          onChange={(nextTab) => setActiveTab(nextTab)}
+          onChange={(nextTab) => {
+            if (nextTab !== 'server') invalidateQwenTest();
+            setActiveTab(nextTab);
+          }}
         />
       </div>
 

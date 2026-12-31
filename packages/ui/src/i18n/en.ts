@@ -104,6 +104,7 @@ export const en = {
   fallbackToSystem: 'Fall back to system voice',
   storage: 'Storage',
   clearSpeechCache: 'Clear speech cache',
+  clearCacheFailed: 'Could not clear cache. Please try again.',
   versionAndLicenses: 'Version {v} · Licenses',
   serverUrl: 'Server URL',
   apiKey: 'API key',
@@ -217,6 +218,7 @@ export const en = {
   enableEdgeVoices: 'Enable Edge online voices',
   saveAndUse: 'Save & Use',
   testConnection: 'Test connection',
+  testingConnection: 'Testing…',
   fallbackToSystemHint:
     'If the server does not respond within 8s, automatically reads that paragraph with system voice.',
   language: 'Language',

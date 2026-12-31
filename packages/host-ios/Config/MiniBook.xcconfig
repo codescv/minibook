@@ -1,7 +1,7 @@
 // MiniBook iOS app settings (MiniBook target, Debug + Release). Versions move in lockstep with
 // package.json and Android build.gradle: MARKETING_VERSION = versionName, CURRENT_PROJECT_VERSION = versionCode.
-MARKETING_VERSION = 0.2.24
-CURRENT_PROJECT_VERSION = 26
+MARKETING_VERSION = 0.2.25
+CURRENT_PROJECT_VERSION = 27
 PRODUCT_BUNDLE_IDENTIFIER = dev.minibook.app
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 

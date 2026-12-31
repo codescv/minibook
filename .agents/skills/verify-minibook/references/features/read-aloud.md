@@ -24,6 +24,7 @@ watches:
 ## Observable Invariants
 - Opening `ReadAloudBar` causes zero reader text reflow; switching across all 3 `VoiceSheet` tabs and Server sub-tabs renders cleanly with zero `console.error`, zero `pageerror`, and zero horizontal overflow.
 - On desktop (`>= 720px`, non-E-Ink), `VoiceSheet` and `SleepTimerSheet` float cleanly above `ReadAloudBar` with zero overlap and full scroll reachability.
+- Server `Test connection` (`qwen-test-btn`) synchronously locks in-flight (`disabled` + `aria-busy` + `Testing…`) against rapid double-clicks, aborts/invalidates stale requests on parameter changes or tab/sheet switches so late errors never overwrite newer results, and renders clear bordered secondary/danger affordances alongside `qwen-save-btn`, `qwen-clear-btn`, and `openai-clear-btn`.
 - `VoiceSheet` stays backed by `PagedList` (`layer="sheet"`) so E-Ink mode stays zero-scroll.
 - Normal-mode `ReadAloudBar` auto-hides after 4s unless a sheet is open; E-Ink mode never auto-hides.
 

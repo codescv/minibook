@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   compareSemver,
   type EinkModeSetting,
@@ -24,7 +24,7 @@ import { useUpdateStore } from '../updater/updater';
 import { AgentFeedbackSheet } from './AgentFeedbackSheet';
 import { readAgentFeedbackEmail } from './agent-feedback';
 
-export const APP_VERSION = '0.2.24';
+export const APP_VERSION = '0.2.25';
 
 export { QWEN_PRESETS, type QwenPresetItem } from '../speech/VoiceSheet';
 
@@ -54,9 +54,20 @@ export function SettingsScreen(): ReactElement {
 
   const [storageMb, setStorageMb] = useState<string>('0.0 MB');
   const [cacheBytes, setCacheBytes] = useState<number>(0);
+  const [clearingCache, setClearingCache] = useState<boolean>(false);
   const [feedbackEmail, setFeedbackEmail] = useState<string>(() => readAgentFeedbackEmail());
   const [otaStatus, setOtaStatus] = useState<OtaStatus | null>(null);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState<boolean>(false);
+
+  const mountedRef = useRef<boolean>(true);
+  const clearingCacheRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const updateStatus = useUpdateStore((s) => s.status);
   const updateCurrentVersion = useUpdateStore((s) => s.currentVersion);
@@ -134,6 +145,42 @@ export function SettingsScreen(): ReactElement {
       cancelled = true;
     };
   }, [host, modelStatus?.installedBytes]);
+
+  const handleClearCache = useCallback(async (): Promise<void> => {
+    if (clearingCacheRef.current) return;
+    clearingCacheRef.current = true;
+    setClearingCache(true);
+    try {
+      await host.speech.clearCache();
+      if (mountedRef.current) {
+        setCacheBytes(0);
+      }
+      try {
+        if (host.settings.storageUsage) {
+          const u = await host.settings.storageUsage();
+          if (mountedRef.current) {
+            const modelsBytes = u.modelsBytes ?? modelStatus?.installedBytes ?? 0;
+            setStorageMb(formatBytesMb(u.booksBytes + u.speechCacheBytes + modelsBytes));
+          }
+        } else {
+          const sz = await host.speech.cacheSize();
+          if (mountedRef.current) {
+            const modelsBytes = modelStatus?.installedBytes ?? 0;
+            setStorageMb(formatBytesMb(sz + modelsBytes));
+          }
+        }
+      } catch {
+        // Storage usage refresh is best-effort after a successful clear.
+      }
+    } catch {
+      useRouteStore.getState().showNotice(t('clearCacheFailed'));
+    } finally {
+      clearingCacheRef.current = false;
+      if (mountedRef.current) {
+        setClearingCache(false);
+      }
+    }
+  }, [host, modelStatus?.installedBytes, t]);
 
   const effectiveVolumePaging = computeEffectiveVolumeKeyPaging(
     settings,
@@ -318,24 +365,9 @@ export function SettingsScreen(): ReactElement {
               type="button"
               className="mb-icon-btn mb-danger-text mb-danger-btn"
               data-testid="settings-clear-cache-btn"
-              onClick={() => {
-                void host.speech.clearCache().then(async () => {
-                  setCacheBytes(0);
-                  try {
-                    if (host.settings.storageUsage) {
-                      const u = await host.settings.storageUsage();
-                      const modelsBytes = u.modelsBytes ?? modelStatus?.installedBytes ?? 0;
-                      setStorageMb(formatBytesMb(u.booksBytes + u.speechCacheBytes + modelsBytes));
-                    } else {
-                      const sz = await host.speech.cacheSize();
-                      const modelsBytes = modelStatus?.installedBytes ?? 0;
-                      setStorageMb(formatBytesMb(sz + modelsBytes));
-                    }
-                  } catch {
-                    // ignore
-                  }
-                });
-              }}
+              disabled={clearingCache}
+              aria-busy={clearingCache || undefined}
+              onClick={() => void handleClearCache()}
             >
               {t('clear')}
             </button>
@@ -561,6 +593,8 @@ export function SettingsScreen(): ReactElement {
     boldIdx,
     storageMb,
     cacheBytes,
+    clearingCache,
+    handleClearCache,
     modelStatus?.installedBytes,
     feedbackEmail,
     otaStatus,

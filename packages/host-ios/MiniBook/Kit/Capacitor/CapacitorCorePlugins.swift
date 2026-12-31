@@ -7,8 +7,8 @@ import UIKit
 public final class AppPlugin: CapacitorPlugin {
   public static let appName = "Books"
   public static let defaultBundleId = "dev.minibook.app"
-  public static let fallbackVersion = "0.2.24"
-  public static let fallbackBuild = "26"
+  public static let fallbackVersion = "0.2.25"
+  public static let fallbackBuild = "27"
   public var launchURL: URL?
   private var observers: [NSObjectProtocol] = []
 

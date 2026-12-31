@@ -338,11 +338,156 @@ test.describe('@read-aloud Read Aloud Bar & Guided 3-Tab VoiceSheet', () => {
       expect(voiceLayout!.lastBottom).toBeLessThanOrEqual(voiceLayout!.scrollBottom + 1);
       await captureVibeScoutScreenshot(page, '04-read-aloud-voice-sheet');
 
-      // Switch to Server tab and verify sub-tabs render cleanly
+      // Switch to Server tab and verify sub-tabs, bordered action hierarchy, double-click lock, and stale-request invalidation
       await tabs.nth(2).click();
       await expect(page.getByTestId('tts-guide-server')).toBeVisible();
       await expect(page.getByTestId('tts-server-subtabs')).toBeVisible();
       await assertNoHorizontalOverflow(page, 'read-aloud server tab');
+
+      const qwenUrlInput = page.getByTestId('qwen-url-input');
+      const qwenTestBtn = page.getByTestId('qwen-test-btn');
+      const qwenSaveBtn = page.getByTestId('qwen-save-btn');
+      await qwenUrlInput.fill('http://127.0.0.1:8000');
+      await qwenSaveBtn.click();
+      const qwenClearBtn = page.getByTestId('qwen-clear-btn');
+      await expect(qwenClearBtn).toBeVisible();
+      await qwenTestBtn.scrollIntoViewIfNeeded();
+
+      // Secondary Test connection & destructive Clear buttons must have explicit borders & fills matching Settings hierarchy
+      const serverActionStyles = await page.evaluate(() => {
+        const testEl = document.querySelector<HTMLElement>('[data-testid="qwen-test-btn"]');
+        const clearEl = document.querySelector<HTMLElement>('[data-testid="qwen-clear-btn"]');
+        const rowEl = clearEl?.closest<HTMLElement>('.mb-sheet-row');
+        if (!testEl || !clearEl || !rowEl) return null;
+        const testCs = getComputedStyle(testEl);
+        const clearCs = getComputedStyle(clearEl);
+        const rowCs = getComputedStyle(rowEl);
+        return {
+          testBg: testCs.backgroundColor,
+          testBorder: parseFloat(testCs.borderTopWidth),
+          clearBg: clearCs.backgroundColor,
+          clearBorder: parseFloat(clearCs.borderTopWidth),
+          clearColor: clearCs.color,
+          rowColor: rowCs.color,
+        };
+      });
+      expect(serverActionStyles).not.toBeNull();
+      expect(serverActionStyles!.testBg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(serverActionStyles!.testBorder).toBeGreaterThanOrEqual(1);
+      expect(serverActionStyles!.clearBg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(serverActionStyles!.clearBorder).toBeGreaterThanOrEqual(1);
+      expect(serverActionStyles!.clearColor).not.toBe(serverActionStyles!.rowColor);
+      await captureVibeScoutScreenshot(page, '04b-read-aloud-server-actions-light');
+
+      // Intercept host.speech.synthesize: verify same-frame double-click lock & stale error never overwrites newer success
+      await page.evaluate(() => {
+        const w = window as Window & {
+          __minibookTestHarness?: {
+            host: {
+              speech: {
+                synthesize: (req: unknown, signal?: AbortSignal) => Promise<unknown>;
+              };
+            };
+          };
+          __qwenProbes?: Array<{
+            baseUrl?: string;
+            aborted: boolean;
+            resolve: (v: unknown) => void;
+            reject: (err: Error) => void;
+          }>;
+        };
+        const speech = w.__minibookTestHarness?.host.speech;
+        if (!speech) return;
+        w.__qwenProbes = [];
+        speech.synthesize = (req: unknown, signal?: AbortSignal) =>
+          new Promise((resolve, reject) => {
+            const entry = {
+              baseUrl: (req as { baseUrl?: string }).baseUrl,
+              aborted: Boolean(signal?.aborted),
+              resolve,
+              reject,
+            };
+            signal?.addEventListener('abort', () => {
+              entry.aborted = true;
+            });
+            w.__qwenProbes!.push(entry);
+          });
+      });
+
+      await qwenUrlInput.fill('http://10.255.255.1:8000');
+      await qwenTestBtn.evaluate((btn) => {
+        (btn as HTMLButtonElement).click();
+        (btn as HTMLButtonElement).click();
+      });
+      await expect(qwenTestBtn).toBeDisabled();
+      await expect(qwenTestBtn).toHaveAttribute('aria-busy', 'true');
+      await expect(page.getByTestId('qwen-test-status')).toContainText('Testing');
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __qwenProbes?: unknown[] }).__qwenProbes?.length ?? 0,
+        ),
+      ).toBe(1);
+
+      // Edit to valid URL while stale probe #0 is still in flight -> aborts #0, unlocks Test button immediately
+      await qwenUrlInput.fill('http://127.0.0.1:8000');
+      await expect(qwenTestBtn).toBeEnabled();
+      expect(
+        await page.evaluate(
+          () =>
+            (window as Window & { __qwenProbes?: Array<{ aborted: boolean }> }).__qwenProbes?.[0]
+              ?.aborted ?? false,
+        ),
+      ).toBe(true);
+
+      await qwenTestBtn.click();
+      await expect(qwenTestBtn).toBeDisabled();
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __qwenProbes?: unknown[] }).__qwenProbes?.length ?? 0,
+        ),
+      ).toBe(2);
+
+      // Resolve newer probe #1 -> shows OK
+      await page.evaluate(() => {
+        const probes = (
+          window as Window & {
+            __qwenProbes?: Array<{ resolve: (v: unknown) => void; reject: (err: Error) => void }>;
+          }
+        ).__qwenProbes;
+        probes?.[1]?.resolve({
+          audio: new Uint8Array([1, 2, 3]),
+          mimeType: 'audio/wav',
+          marks: [],
+          synthMs: 300,
+          durationMs: 1000,
+        });
+      });
+      await expect(page.getByTestId('qwen-test-status')).toContainText('OK · 0.3 s for 1.0 s');
+      await expect(qwenTestBtn).toBeEnabled();
+
+      // Reject stale probe #0 later -> must NOT overwrite the newer OK result
+      await page.evaluate(() => {
+        const probes = (
+          window as Window & {
+            __qwenProbes?: Array<{ reject: (err: Error) => void }>;
+          }
+        ).__qwenProbes;
+        probes?.[0]?.reject(new Error('ETIMEDOUT'));
+      });
+      await expect(page.getByTestId('qwen-test-status')).toContainText('OK · 0.3 s for 1.0 s');
+
+      // Also verify OpenAI sub-tab Clear button has matching bordered danger styling
+      await page.getByTestId('tts-server-subtabs').getByRole('tab', { name: 'OpenAI API' }).click();
+      await page.getByTestId('openai-save-btn').click();
+      const openaiClearBtn = page.getByTestId('openai-clear-btn');
+      await expect(openaiClearBtn).toBeVisible();
+      const openaiClearStyle = await openaiClearBtn.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { bg: cs.backgroundColor, border: parseFloat(cs.borderTopWidth) };
+      });
+      expect(openaiClearStyle.bg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(openaiClearStyle.border).toBeGreaterThanOrEqual(1);
+      await assertNoHorizontalOverflow(page, 'read-aloud server openai tab');
 
       await page.keyboard.press('Escape');
       errors.assertZeroErrors('read-aloud voice sheet');
@@ -366,6 +511,31 @@ test.describe('@read-aloud Read Aloud Bar & Guided 3-Tab VoiceSheet', () => {
       await tabs.nth(1).click();
       await expect(mobile.page.getByTestId('kokoro-model-card')).toBeVisible();
       await assertNoHorizontalOverflow(mobile.page, 'read-aloud mobile dark');
+
+      // Also verify Server tab with all 3 action buttons (Test / Save & Use / Clear) on 393px Dark mobile
+      await tabs.nth(2).click();
+      await mobile.page.getByTestId('qwen-save-btn').click();
+      await expect(mobile.page.getByTestId('qwen-clear-btn')).toBeVisible();
+      await mobile.page.getByTestId('qwen-test-btn').scrollIntoViewIfNeeded();
+      const darkMobileBtnStyles = await mobile.page.evaluate(() => {
+        const testEl = document.querySelector<HTMLElement>('[data-testid="qwen-test-btn"]');
+        const clearEl = document.querySelector<HTMLElement>('[data-testid="qwen-clear-btn"]');
+        if (!testEl || !clearEl) return null;
+        return {
+          testBg: getComputedStyle(testEl).backgroundColor,
+          testBorder: parseFloat(getComputedStyle(testEl).borderTopWidth),
+          clearBg: getComputedStyle(clearEl).backgroundColor,
+          clearBorder: parseFloat(getComputedStyle(clearEl).borderTopWidth),
+        };
+      });
+      expect(darkMobileBtnStyles).not.toBeNull();
+      expect(darkMobileBtnStyles!.testBg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(darkMobileBtnStyles!.testBorder).toBeGreaterThanOrEqual(1);
+      expect(darkMobileBtnStyles!.clearBg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(darkMobileBtnStyles!.clearBorder).toBeGreaterThanOrEqual(1);
+      await assertNoHorizontalOverflow(mobile.page, 'read-aloud mobile server dark');
+      await captureVibeScoutScreenshot(mobile.page, '04c-read-aloud-server-mobile-dark');
+
       await mobile.page.keyboard.press('Escape');
       mobile.errors.assertZeroErrors('read-aloud mobile dark');
     } finally {
@@ -433,8 +603,58 @@ test.describe('@settings-and-feedback Settings & Feedback UI', () => {
       expect(darkClearStyle.bg).not.toBe('rgba(0, 0, 0, 0)');
       await assertNoHorizontalOverflow(page, 'settings desktop dark');
 
-      // Clicking Clear empties cache and hides button cleanly
+      // Intercept host.speech.clearCache: verify same-frame double-click lock, failure notice (zero unhandled rejection), and retry success
+      await page.evaluate(() => {
+        const w = window as Window & {
+          __minibookTestHarness?: {
+            host: { speech: { clearCache: () => Promise<void> } };
+          };
+          __clearCacheCalls?: number;
+          __settleClearCache?: (ok: boolean) => void;
+        };
+        const speech = w.__minibookTestHarness?.host.speech;
+        if (!speech) return;
+        const origClear = speech.clearCache.bind(speech);
+        w.__clearCacheCalls = 0;
+        speech.clearCache = () => {
+          w.__clearCacheCalls = (w.__clearCacheCalls ?? 0) + 1;
+          return new Promise<void>((resolve, reject) => {
+            w.__settleClearCache = (ok: boolean) => {
+              if (ok) void origClear().then(resolve, reject);
+              else reject(new Error('Cache lock busy'));
+            };
+          });
+        };
+      });
+
+      await clearBtn.evaluate((btn) => {
+        (btn as HTMLButtonElement).click();
+        (btn as HTMLButtonElement).click();
+      });
+      await expect(clearBtn).toBeDisabled();
+      await expect(clearBtn).toHaveAttribute('aria-busy', 'true');
+      expect(
+        await page.evaluate(
+          () => (window as Window & { __clearCacheCalls?: number }).__clearCacheCalls ?? 0,
+        ),
+      ).toBe(1);
+
+      await page.evaluate(() => {
+        (window as Window & { __settleClearCache?: (ok: boolean) => void }).__settleClearCache?.(
+          false,
+        );
+      });
+      await expect(page.locator('.mb-notice-banner')).toContainText('Could not clear cache');
+      await expect(clearBtn).toBeEnabled();
+      await page.getByRole('button', { name: 'Dismiss notice' }).click();
+
+      // Retry succeeds, empties cache, and hides button cleanly
       await clearBtn.click();
+      await page.evaluate(() => {
+        (window as Window & { __settleClearCache?: (ok: boolean) => void }).__settleClearCache?.(
+          true,
+        );
+      });
       await expect(clearBtn).toHaveCount(0);
 
       errors.assertZeroErrors('settings & feedback');

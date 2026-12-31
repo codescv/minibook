@@ -106,6 +106,7 @@ export const ja: I18nDict = {
   fallbackToSystem: 'システム音声に自動切り替え',
   storage: 'ストレージ',
   clearSpeechCache: '音声キャッシュを消去',
+  clearCacheFailed: 'キャッシュを消去できませんでした。もう一度お試しください。',
   versionAndLicenses: 'バージョン {v} · ライセンス',
   serverUrl: 'サーバー URL',
   apiKey: 'API キー',
@@ -218,6 +219,7 @@ export const ja: I18nDict = {
   enableEdgeVoices: 'Edge オンライン音声を有効化',
   saveAndUse: '保存して使用',
   testConnection: '接続テスト',
+  testingConnection: 'テスト中…',
   fallbackToSystemHint:
     'サーバーが 8 秒以内に応答しない場合、その段落をシステム音声で途切れず読み上げます。',
   language: '言語',

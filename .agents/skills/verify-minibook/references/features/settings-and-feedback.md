@@ -28,6 +28,7 @@ watches:
 ## Observable Invariants
 - Default-ON diagnostic log attachment never bypasses the summary/details validation gate (`agent-feedback-summary-error`).
 - Rapid double-clicking Send (`send-agent-feedback-btn`) is synchronously locked in-flight so only one feedback dispatch fires before completion or unlock on failure.
+- Rapid double-clicking Storage Clear (`settings-clear-cache-btn`) is synchronously locked in-flight (`disabled` + `aria-busy`) so only one `clearCache()` call fires, and failures show a non-modal `.mb-notice-banner` error and unlock for retry without unhandled promise rejections.
 - Native feedback dispatch redacts secrets (e.g. `password=<redacted>`) in `webLogText`; turning diagnostic logs OFF without an image falls back cleanly to `mailto:` via `host.files.openExternal`.
 - Settings screen renders cleanly in Light, Dark, and E-Ink modes with zero `console.error`, zero `pageerror`, and zero horizontal overflow; Android APK updater is hidden on iOS and Desktop.
 
